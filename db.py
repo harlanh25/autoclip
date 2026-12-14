@@ -27,8 +27,8 @@ TRIAL_DAYS = 30
 # between a Google sign-in and several unmetered routes; those were removed or
 # locked down in the same change. Demo means: video clipping on, capped at
 # plans.DEMO_SESSION_LIMIT sessions and the demo monthly publish cap, for
-# TRIAL_DAYS; audio sync off (it uses the paid residential proxy and has no
-# real demo cap - db.set_user_tier gives audio demo 999999).
+# TRIAL_DAYS; audio sync on, limited to 3 episodes for the whole trial
+# (enforced in podcast_sync_worker.process_config, DEMO_AUDIO_SYNCS).
 # Set AUTOCLIP_AUTO_DEMO_SIGNUPS=0 on the service to go back to manual
 # approval, e.g. during a spam wave.
 AUTO_DEMO_SIGNUPS = os.environ.get('AUTOCLIP_AUTO_DEMO_SIGNUPS', '1') != '0'
@@ -162,13 +162,14 @@ def create_or_update_user(google_id, email, name, picture_url):
             new_id = db.execute(sql, params).lastrowid
         db.commit()
         if AUTO_DEMO_SIGNUPS and not is_bootstrap_admin:
-            # Not set_user_tier('demo'): that sets has_clipping=0, which makes
-            # the upload routes refuse the user, so a demo user couldn't try
-            # anything. Enable clipping explicitly; the demo caps still apply
-            # via video_tier='demo' in plans.can_create_session/can_publish_video.
+            # Not set_user_tier('demo'): that sets has_clipping=0 and
+            # has_audio=0, so the upload and audio routes refuse the user and
+            # a demo user couldn't try anything. Enable both explicitly; demo
+            # limits still apply via video_tier/audio_tier='demo'.
             db.execute(
                 "UPDATE users SET video_tier='demo', audio_tier='demo', "
-                "has_clipping=1, has_audio=0, clipping_monthly_cap=3 WHERE id=?",
+                "has_clipping=1, has_audio=1, clipping_monthly_cap=3, "
+                "audio_monthly_cap=3 WHERE id=?",
                 (new_id,)
             )
             db.commit()
