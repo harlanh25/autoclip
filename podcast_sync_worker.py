@@ -97,6 +97,11 @@ def _iso8601_to_seconds(iso):
     return total or None
 
 
+# Episodes a demo user can sync over the whole trial. Matches the demo
+# audio cap shown in plans.AUDIO_TIERS and set at signup in db.py.
+DEMO_AUDIO_SYNCS = 3
+
+
 def fetch_playlist_videos(playlist_id: str, max_results: int = 20):
     """Return newest videos in a playlist. Each item = {videoId, title, publishedAt}."""
     if not YOUTUBE_API_KEY:
@@ -511,6 +516,35 @@ def process_config(conn, config: dict) -> int:
         ).fetchone()
         used = usage_row["audio_episodes"] if usage_row else 0
 
+        # Demo users (new signups go straight to demo since Dec 2026) get
+        # DEMO_AUDIO_SYNCS episodes for the whole trial, not per month. The
+        # monthly cap alone would let a trial that straddles a month boundary
+        # sync twice the allowance, and nothing here ever checked trial
+        # expiry, so a demo user would have kept getting 3 a month forever.
+        is_demo = False
+        demo_row = conn.execute(
+            "SELECT audio_tier, CASE WHEN trial_expires_at IS NOT NULL "
+            "AND trial_expires_at < CURRENT_TIMESTAMP THEN 1 ELSE 0 END AS trial_over "
+            "FROM users WHERE id=?", (user_id,)
+        ).fetchone()
+        if demo_row and demo_row["audio_tier"] == "demo":
+            is_demo = True
+            if demo_row["trial_over"]:
+                log.warning(f"[cfg={config_id}] User {user_id} demo trial has ended. Skipping.")
+                conn.execute(
+                    "UPDATE audio_sync_runs SET finished_at=CURRENT_TIMESTAMP, status='success', "
+                    "episodes_synced=0, error_message='demo trial ended' WHERE id=?",
+                    (run_id,),
+                )
+                conn.commit()
+                return 0
+            total_row = conn.execute(
+                "SELECT COALESCE(SUM(audio_episodes), 0) AS n FROM usage_monthly WHERE user_id=?",
+                (user_id,),
+            ).fetchone()
+            used = int(total_row["n"] or 0)
+            cap = DEMO_AUDIO_SYNCS
+
         if cap is not None and used >= cap:
             log.warning(f"[cfg={config_id}] User {user_id} hit audio cap ({used}/{cap}). Skipping.")
             conn.execute(
@@ -551,6 +585,17 @@ def process_config(conn, config: dict) -> int:
             new_videos = [v for v in new_videos if (v.get("title") or "") != "Deleted video"]
 
         log.info(f"[cfg={config_id}] {len(new_videos)} new videos to sync")
+
+        # A demo user's first sync sees up to 20 unsynced videos, and the loop
+        # below runs oldest-first, so the cap would spend all 3 demo episodes on
+        # the oldest ones. Keep the top of the playlist instead: newest, as long
+        # as the playlist is ordered newest-first (the Audio page asks for that).
+        if is_demo:
+            _remaining = max(0, cap - used)
+            if len(new_videos) > _remaining:
+                log.info(f"[cfg={config_id}] demo: keeping the {_remaining} newest of "
+                         f"{len(new_videos)} new videos")
+                new_videos = new_videos[:_remaining]
 
         # Process oldest-first so podcast order is chronological
         new_videos.reverse()

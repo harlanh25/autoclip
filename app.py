@@ -174,6 +174,60 @@ def _gate_expired_trials():
         return  # never lock anyone out on an internal error
 
 
+def _user_can_access_session(user, session):
+    """Admin, the session's owner, or anyone granted its channel.
+
+    Channel access is included so a co-host granted a channel (TJ on the
+    founder channels) keeps working on sessions someone else uploaded.
+    Sessions with neither an owner nor a channel predate multi-tenancy and
+    are admin-only.
+    """
+    if not user or not session:
+        return False
+    if user.get('role') == 'admin':
+        return True
+    owner = session.get('owner_user_id')
+    if owner is not None and str(owner) == str(user['id']):
+        return True
+    yt = session.get('channel_youtube_id')
+    if yt and autoclip_db.user_has_channel_access_by_yt_id(user['id'], yt):
+        return True
+    return False
+
+
+@app.before_request
+def _enforce_session_ownership():
+    """Every route with <session_id> in its URL is limited to people allowed
+    on that session.
+
+    Until Dec 2026 load_session() was a plain lookup and none of the session
+    routes (studio, clips, transcribe, detect_segments, execute_all, ...)
+    checked who was asking. Any approved user who saw a session id in a URL
+    could read its transcript or start paid Whisper/GPT/image work on it.
+    Done here, once, so a new session route can't forget it.
+
+    Answers 404 rather than 403 so ids of other people's sessions can't be
+    confirmed by probing. Runs after _enforce_auth_globally, so the user is
+    signed in by now.
+    """
+    from flask import request as _rq, jsonify as _jf
+    sid = (_rq.view_args or {}).get('session_id')
+    if not sid:
+        return
+    user = autoclip_auth.get_current_user()
+    if not user:
+        return  # the auth gate already handled this
+    session = load_session(sid)
+    if session is None:
+        return  # let the route return its own not-found
+    if _user_can_access_session(user, session):
+        return
+    app.logger.warning(f'session access denied: user {user["id"]} -> session {sid} ({_rq.path})')
+    if _rq.path.startswith('/api/'):
+        return _jf({'error': 'Session not found'}), 404
+    return "Session not found", 404
+
+
 
 # __STRIPE_BP__
 try:
@@ -402,137 +456,20 @@ def thumbnails_page():
 # ─────────────────────────────────────────
 
 
-@app.route('/api/pull_latest_video', methods=['POST'])
-def pull_latest_video():
-    import subprocess
-    req_data = request.json or {}
-    channel_id = req_data.get('channel_id', 'UC3llcEBdtsSi0qTDtKs1QpA')
-    CHANNEL_HANDLES = {
-        'UCEsOcvBbXtO8AyyY2tZYJpg': '@PowerTwoCFB',
-        'UC3llcEBdtsSi0qTDtKs1QpA': '@CFBAddiction',
-        'UCrZfTzLVUeFiYL65Q2ohGGQ': '@ACCFootballAddiction',
-        'UCZNyN9HE6dEODo34dU-LVfg': '@SECFootballAddiction',
-        'UCM1psK9YLuXtW1La8yJGa6Q': '@Big10FootballAddiction',
-        'UCaAn3sLjMU5rdA3A7cW5nsA': '@Big12FootballAddiction',
-    }
-    handle = CHANNEL_HANDLES.get(channel_id)
-    channel_url = f'https://www.youtube.com/{handle}' if handle else f'https://www.youtube.com/channel/{channel_id}'
-    result = subprocess.run(
-        ['yt-dlp', '--flat-playlist', '--playlist-end', '1',
-         '--print', '%(id)s|||%(title)s|||%(duration)s', channel_url],
-        capture_output=True, text=True, timeout=60
-    )
-    if result.returncode != 0 or not result.stdout.strip():
-        return jsonify({'error': 'Could not fetch channel videos', 'detail': result.stderr}), 500
-    line = result.stdout.strip().split("\n")[0]
-    parts = line.split("|||")
-    video_id = parts[0].strip()
-    video_title = parts[1].strip() if len(parts) > 1 else 'Latest Video'
-    duration = parts[2].strip() if len(parts) > 2 else 'unknown'
-    video_url = f'https://www.youtube.com/watch?v={video_id}'
-    session_id = str(uuid.uuid4())[:8]
-    filename = f"{session_id}.mp4"
-    filepath = UPLOAD_DIR / filename
-    dl = subprocess.run(
-        ['yt-dlp', '-f', 'best[ext=mp4]/best', '-o', str(filepath), video_url],
-        capture_output=True, text=True, timeout=3600
-    )
-    if dl.returncode != 0:
-        return jsonify({'error': 'Download failed', 'detail': dl.stderr}), 500
-    session = {
-        'id': session_id,
-        'show_name': video_title,
-        'video_file': filename,
-        'video_path': str(filepath),
-        'video_url': video_url,
-        'video_id': video_id,
-        'transcript': None,
-        'segments': [],
-        'clips': []
-    }
-    save_session(session_id, session)
-    return jsonify({
-        'session_id': session_id,
-        'video_id': video_id,
-        'title': video_title,
-        'duration': duration,
-        'status': 'downloaded'
-    })
-
-@app.route('/api/upload/signed-url', methods=['POST'])
-def get_upload_signed_url():
-    """Step 1: browser asks for a signed URL to PUT the video directly to GCS."""
-    data = request.get_json() or {}
-    filename = data.get('filename', 'video.mp4')
-    content_type = data.get('content_type', 'video/mp4')
-    session_id = str(uuid.uuid4())[:8]
-    ext = Path(filename).suffix or '.mp4'
-    gcs_key = f"uploads/{session_id}{ext}"
-    signed_url = gcs_helper.generate_upload_url(gcs_key, content_type)
-    return jsonify({
-        'session_id': session_id,
-        'gcs_key': gcs_key,
-        'signed_url': signed_url,
-    })
-
-@app.route('/api/upload/complete', methods=['POST'])
-def complete_upload():
-    """Step 2: browser confirms upload done, we create the session."""
-    user = autoclip_auth.get_current_user()
-    if not user['has_clipping']:
-        return jsonify({'error': 'clipping subscription required'}), 403
-
-    # __AUTOCLIP_TRIAL_GATE_V1__
-    # Enforce demo session limit + trial expiration
-    ok, reason = plans.can_create_session(user)
-    if not ok:
-        return jsonify({'error': reason, 'upgrade_url': '/pricing'}), 402  # 402 Payment Required
-
-    data = request.get_json() or {}
-    session_id = data.get('session_id')
-    gcs_key = data.get('gcs_key')
-    show_name = data.get('show_name', 'Live Show')
-    channel_db_id = data.get('channel_id')  # DB primary key from channels table
-    if not session_id or not gcs_key:
-        return jsonify({'error': 'session_id and gcs_key required'}), 400
-
-    # Verify user has access to selected channel (if any)
-    channel_yt_id = None
-    if channel_db_id:
-        ch = autoclip_db.get_channel_by_id(int(channel_db_id))
-        if not ch:
-            return jsonify({'error': 'channel not found'}), 400
-        if user['role'] != 'admin' and not autoclip_db.user_has_channel_access(user['id'], ch['id']):
-            return jsonify({'error': 'no access to selected channel'}), 403
-        channel_yt_id = ch['youtube_channel_id']
-
-    session = {
-        'id': session_id,
-        'show_name': show_name,
-        'gcs_key': gcs_key,
-        'gcs_uri': f"gs://{gcs_helper.BUCKET_NAME}/{gcs_key}",
-        'owner_user_id': user['id'],
-        'channel_id': int(channel_db_id) if channel_db_id else None,
-        'channel_youtube_id': channel_yt_id,
-        'transcript': None,
-        'segments': [],
-        'clips': []
-    }
-    save_session(session_id, session)
-
-    # Increment session counter for demo cap tracking
-    try:
-        _db = autoclip_db.get_db()
-        _db.execute(
-            "UPDATE users SET sessions_created_count = COALESCE(sessions_created_count, 0) + 1 WHERE id=?",
-            (user['id'],)
-        )
-        _db.commit()
-    except Exception as _ce:
-        app.logger.warning(f'Failed to bump sessions_created_count for user {user["id"]}: {_ce}')
-
-    return jsonify({'session_id': session_id, 'status': 'uploaded'})
-
+# Removed Dec 2026: /api/pull_latest_video, /api/upload/signed-url and
+# /api/upload/complete. Nothing in templates/ or static/ called them - the
+# upload page uses /api/upload/chunks/* - but they were still live, and they
+# were the reason new signups couldn't skip manual approval:
+#   - pull_latest_video ran yt-dlp in the web container on ANY channel id
+#     from the request body (hardcoded CFB channels from the single-tenant
+#     days), up to an hour per call, with no entitlement or demo-cap check.
+#     It also downloaded third-party content, which contradicts the use case
+#     we attested to YouTube.
+#   - upload/signed-url handed out unbounded GCS PUT URLs with no
+#     has_clipping check.
+#   - upload/complete was the ONLY place the 3-session demo cap was enforced,
+#     so the cap silently did nothing on the real (chunked) upload path. That
+#     check now lives in upload_chunks_init/complete.
 
 @app.route('/api/transcribe/<session_id>', methods=['POST'])
 def transcribe(session_id):
@@ -5345,6 +5282,12 @@ def save_segment_ads(session_id, segment_index):
 
 CHUNK_SIZE_BYTES = 32 * 1024 * 1024  # 32 MB
 
+# Largest source video we accept. Matches MAX_CONTENT_LENGTH. Before Dec 2026
+# file_size was taken from the client unchecked, so one request could ask for
+# thousands of signed chunk URLs. A 3-hour 1080p show is roughly 5-8 GB.
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024 * 1024
+MAX_UPLOAD_CHUNKS = (MAX_UPLOAD_BYTES + CHUNK_SIZE_BYTES - 1) // CHUNK_SIZE_BYTES
+
 
 @app.route('/api/upload/chunks/init', methods=['POST'])
 def upload_chunks_init():
@@ -5378,6 +5321,17 @@ def upload_chunks_init():
     file_size = int(data.get('file_size', 0))
     if file_size <= 0:
         return jsonify({'error': 'file_size must be positive'}), 400
+    if file_size > MAX_UPLOAD_BYTES:
+        return jsonify({'error': f'File is too large. The limit is '
+                                 f'{MAX_UPLOAD_BYTES // (1024 ** 3)} GB.'}), 413
+
+    # Demo session cap + trial expiry. This used to run only in the old
+    # /api/upload/complete route, which the upload page stopped calling, so
+    # demo users had no session limit at all. Checked here so a capped user
+    # is refused before uploading gigabytes, and again in complete.
+    ok, reason = plans.can_create_session(user)
+    if not ok:
+        return jsonify({'error': reason, 'upgrade_url': '/pricing'}), 402
 
     session_id = uuid.uuid4().hex[:8]
 
@@ -5426,6 +5380,18 @@ def upload_chunks_complete():
 
     if not session_id or chunk_count <= 0 or not channel_db_id:
         return jsonify({'error': 'session_id, channel_id, chunk_count required'}), 400
+    if chunk_count > MAX_UPLOAD_CHUNKS:
+        return jsonify({'error': 'too many chunks'}), 413
+
+    ok, reason = plans.can_create_session(user)
+    if not ok:
+        return jsonify({'error': reason, 'upgrade_url': '/pricing'}), 402
+
+    # session_id comes from the client and save_session() upserts, so without
+    # this a caller could overwrite another user's session by reusing its id.
+    _existing = load_session(session_id)
+    if _existing and _existing.get('owner_user_id') != user['id']:
+        return jsonify({'error': 'session id already in use'}), 409
 
     # Access check
     ch = autoclip_db.get_channel_by_id(int(channel_db_id))
@@ -5440,6 +5406,25 @@ def upload_chunks_complete():
         gcs_storage.compose_chunks(session_id, chunk_count, final_key, content_type=content_type)
     except Exception as e:
         return jsonify({'error': f'compose failed: {e}'}), 500
+
+    # The signed chunk URLs don't limit bytes per PUT, so a client can send
+    # chunks bigger than CHUNK_SIZE_BYTES. Check the real composed size.
+    try:
+        _final_blob = gcs_storage.get_bucket().get_blob(final_key)
+        _final_size = _final_blob.size if _final_blob else 0
+    except Exception as e:
+        app.logger.warning(f'could not read size of {final_key}: {e}')
+        _final_size = 0
+    if _final_size > MAX_UPLOAD_BYTES:
+        app.logger.warning(f'upload {session_id} by user {user["id"]} is '
+                           f'{_final_size} bytes, over the cap; deleting')
+        try:
+            _final_blob.delete()
+            gcs_storage.delete_chunks(session_id)
+        except Exception as e:
+            app.logger.warning(f'cleanup of oversized upload {session_id} failed: {e}')
+        return jsonify({'error': f'File is too large. The limit is '
+                                 f'{MAX_UPLOAD_BYTES // (1024 ** 3)} GB.'}), 413
 
     # Clean up chunk objects
     try:
@@ -5475,6 +5460,18 @@ def upload_chunks_complete():
         _db.commit()
     except Exception:
         pass
+
+    # Demo cap counter. Moved here from the removed /api/upload/complete,
+    # which was the only place it was bumped.
+    try:
+        _db = autoclip_db.get_db()
+        _db.execute(
+            "UPDATE users SET sessions_created_count = COALESCE(sessions_created_count, 0) + 1 WHERE id=?",
+            (user['id'],)
+        )
+        _db.commit()
+    except Exception as _ce:
+        app.logger.warning(f'Failed to bump sessions_created_count for user {user["id"]}: {_ce}')
 
     return jsonify({'session_id': session_id, 'status': 'uploaded'})
 
