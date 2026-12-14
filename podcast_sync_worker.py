@@ -102,26 +102,61 @@ def fetch_playlist_videos(playlist_id: str, max_results: int = 20):
     if not YOUTUBE_API_KEY:
         raise RuntimeError("YOUTUBE_API_KEY not set")
 
+    # Page through the WHOLE playlist, then keep the newest max_results by
+    # video publish date. playlistItems returns items in playlist position
+    # order, not date order. This used to take only the first page of 20 and
+    # assume newest-first, which holds for UU... uploads playlists but not for
+    # a hand-curated playlist, where YouTube appends new videos at the bottom.
+    # Trials to Triumph (config 24) has 43 videos ordered that way: from
+    # 2026-12-03 to 2026-12-14 every hourly run saw the same 20 old items,
+    # synced 0 and reported success, so nothing looked wrong in the UI.
+    # Taking only the newest max_results (rather than everything) keeps the
+    # old behaviour of never back-publishing a show's entire archive.
     url = "https://www.googleapis.com/youtube/v3/playlistItems"
-    params = {
-        "part": "snippet,contentDetails",
-        "playlistId": playlist_id,
-        "maxResults": max_results,
-        "key": YOUTUBE_API_KEY,
-    }
-    resp = requests.get(url, params=params, timeout=30)
-    resp.raise_for_status()
-    data = resp.json()
-
     items = []
-    for item in data.get("items", []):
-        snippet = item.get("snippet", {})
-        content = item.get("contentDetails", {})
-        items.append({
-            "videoId": content.get("videoId"),
-            "title": snippet.get("title"),
-            "publishedAt": snippet.get("publishedAt"),
-        })
+    page_token = None
+    # 20 pages x 50 = 1,000 items at 1 quota unit per page. A guard against
+    # a runaway loop, not a real limit for any show we have.
+    for _page in range(20):
+        params = {
+            "part": "snippet,contentDetails",
+            "playlistId": playlist_id,
+            "maxResults": 50,
+            "key": YOUTUBE_API_KEY,
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        resp = requests.get(url, params=params, timeout=30)
+        resp.raise_for_status()
+        data = resp.json()
+        for item in data.get("items", []):
+            snippet = item.get("snippet", {})
+            content = item.get("contentDetails", {})
+            items.append({
+                "videoId": content.get("videoId"),
+                "title": snippet.get("title"),
+                "publishedAt": snippet.get("publishedAt"),
+                # videoPublishedAt is when the video went public; snippet
+                # publishedAt is when it was ADDED to the playlist. Private
+                # or removed videos have no videoPublishedAt, so fall back
+                # to the add time to keep them in the window and retried as
+                # before (a creator may flip a private video public later).
+                "_sortKey": content.get("videoPublishedAt") or snippet.get("publishedAt") or "",
+            })
+        page_token = data.get("nextPageToken")
+        if not page_token:
+            break
+    else:
+        logging.getLogger(__name__).warning(
+            "playlist %s has more than 1,000 items; only the first 1,000 were read",
+            playlist_id)
+
+    # ISO-8601 UTC strings sort correctly as text. Newest first, because
+    # process_config reverses this list to publish oldest-first.
+    items.sort(key=lambda i: i["_sortKey"], reverse=True)
+    items = items[:max_results]
+    for i in items:
+        i.pop("_sortKey", None)
 
     # playlistItems carries the PLAYLIST ITEM's description, which can be
     # stale or truncated. Fetch the real video descriptions in one batched
