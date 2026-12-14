@@ -73,3 +73,7 @@ CREATE TABLE IF NOT EXISTS usage_monthly (
     PRIMARY KEY (user_id, period),
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
+
+-- Sync Now queue (Dec 2026). The web app on Cloud Run sets this; the VM's
+-- autoclip-sync-now.timer clears it and runs the sync. NULL = nothing queued.
+ALTER TABLE audio_sync_configs ADD COLUMN sync_requested_at TIMESTAMP;

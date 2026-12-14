@@ -1,0 +1,18 @@
+# Polls for Sync Now button presses once a minute, all day.
+# The hourly autoclip-sync.timer is limited to 5am-8pm because unattended
+# overnight runs almost never succeeded through the proxy (Sep 30 2026), but a
+# button press is a person asking right now, so this one runs 24 hours.
+# An empty poll is one SELECT and exits silently.
+#
+# The matching autoclip-sync-now.service is a copy of autoclip-sync.service
+# with --pending-requests added to ExecStart (the API key lives in that unit).
+[Unit]
+Description=AutoClip Sync Now poller
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

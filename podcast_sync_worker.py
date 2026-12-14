@@ -676,7 +676,119 @@ def process_config(conn, config: dict) -> int:
     return synced_count
 
 
+# ----------------------------------------------------------------------
+# Sync Now queue
+# ----------------------------------------------------------------------
+# Why this exists: the Sync Now button used to Popen this script from the web
+# app. That only worked while the web app ran on the VM. After the Sep 3 2026
+# Cloud Run cutover the web container had none of the VM paths, the subprocess
+# died instantly, and because output went to DEVNULL and only Popen() was
+# checked, the button returned success and did nothing for three months.
+#
+# Now the web app only writes audio_sync_configs.sync_requested_at, and a
+# one-minute systemd timer on the VM (autoclip-sync-now.timer) runs this
+# script with --pending-requests to pick those up. The VM is the only place
+# that has the residential proxy, yt-dlp and Deno, so the work has to run here.
+
+LOCK_PATH = LOG_DIR / "sync.lock"
+
+
+def _take_run_lock(blocking: bool):
+    """Serialise every run of this script on the VM.
+
+    Two overlapping runs on the same config both read "what's already synced"
+    before either writes, so both would download and publish the same video:
+    duplicate episodes on a customer's podcast feed. Before the queue there was
+    only one unit, and systemd never starts a oneshot twice, so this was never
+    needed. The hourly unit and the Sync Now unit are two units, so it is now.
+
+    The hourly run waits (blocking=True). The Sync Now poller does not: if the
+    hourly run holds the lock it exits, leaves the request queued, and the next
+    poll a minute later tries again.
+    """
+    import fcntl
+    fh = open(LOCK_PATH, "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+    except BlockingIOError:
+        fh.close()
+        return None
+    return fh  # keep a reference: closing the file releases the lock
+
+
+def run_pending_requests():
+    """Process configs whose Sync Now button was pressed. Called every minute."""
+    conn = get_db()
+    pending = conn.execute(
+        "SELECT id FROM audio_sync_configs "
+        "WHERE sync_requested_at IS NOT NULL ORDER BY sync_requested_at"
+    ).fetchall()
+    if not pending:
+        # Silent on purpose: this runs 1,440 times a day and an empty poll
+        # would otherwise bury the real sync logs in journald.
+        conn.close()
+        return
+
+    lock = _take_run_lock(blocking=False)
+    if lock is None:
+        log.warning(f"Sync Now: {len(pending)} request(s) waiting; another sync "
+                    "holds the lock. Will retry next minute.")
+        conn.close()
+        return
+
+    if not YOUTUBE_API_KEY:
+        log.error("YOUTUBE_API_KEY environment variable is not set. Aborting.")
+        conn.close()
+        sys.exit(1)
+
+    try:
+        for row in pending:
+            config_id = row["id"]
+            # Claim before running: clearing the flag first means a crash
+            # mid-sync drops the request rather than retrying it every minute
+            # forever. A dropped request costs nothing, the hourly run still
+            # covers the config.
+            claimed = conn.execute(
+                "UPDATE audio_sync_configs SET sync_requested_at = NULL "
+                "WHERE id = ? AND sync_requested_at IS NOT NULL",
+                (config_id,),
+            ).rowcount
+            conn.commit()
+            if not claimed:
+                continue
+            cfg_row = conn.execute(
+                "SELECT c.*, u.has_audio FROM audio_sync_configs c "
+                "JOIN users u ON u.id = c.user_id "
+                "WHERE c.is_active = 1 AND u.has_audio = 1 AND c.id = ?",
+                (config_id,),
+            ).fetchone()
+            if not cfg_row:
+                log.warning(f"Sync Now: config {config_id} is inactive or its "
+                            "user has no audio entitlement. Request dropped.")
+                continue
+            log.warning(f"Sync Now: running requested sync for config {config_id}")
+            try:
+                process_config(conn, dict(cfg_row))
+            except Exception as e:
+                log.error(f"Sync Now: unhandled error on config {config_id}: {e}",
+                          exc_info=True)
+                try:
+                    conn.rollback()
+                except Exception as rb_err:
+                    log.error(f"rollback failed after config {config_id}: {rb_err}")
+    finally:
+        conn.close()
+        lock.close()
+
+
 def main():
+    if '--pending-requests' in sys.argv:
+        run_pending_requests()
+        return
+
+    # Wait for any Sync Now run in progress rather than overlapping it.
+    _lock = _take_run_lock(blocking=True)
+
     log.info("=" * 60)
     log.info(f"AutoClip audio sync starting @ {datetime.now().isoformat()}")
     log.info("=" * 60)
