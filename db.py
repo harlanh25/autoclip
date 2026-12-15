@@ -22,6 +22,17 @@ TRIAL_DAYS = 30
 # signed up midweek might never record inside the window.
 TRIAL_DAYS = 30
 
+# New signups go straight into the demo tier instead of waiting on a manual
+# approval (Dec 2026). The gate existed because approval was the only thing
+# between a Google sign-in and several unmetered routes; those were removed or
+# locked down in the same change. Demo means: video clipping on, capped at
+# plans.DEMO_SESSION_LIMIT sessions and the demo monthly publish cap, for
+# TRIAL_DAYS; audio sync on, limited to 3 episodes for the whole trial
+# (enforced in podcast_sync_worker.process_config, DEMO_AUDIO_SYNCS).
+# Set AUTOCLIP_AUTO_DEMO_SIGNUPS=0 on the service to go back to manual
+# approval, e.g. during a spam wave.
+AUTO_DEMO_SIGNUPS = os.environ.get('AUTOCLIP_AUTO_DEMO_SIGNUPS', '1') != '0'
+
 
 def get_conn():
     """Standalone connection, no Flask involvement.
@@ -131,7 +142,7 @@ def create_or_update_user(google_id, email, name, picture_url):
         return get_user_by_id(existing['id'])
     else:
         role = 'admin' if is_bootstrap_admin else 'member'
-        is_approved = 1 if is_bootstrap_admin else 0
+        is_approved = 1 if (is_bootstrap_admin or AUTO_DEMO_SIGNUPS) else 0
         # 30 days rather than the original 7. These are weekly shows - a
         # 7-day window could cover a single episode, and a creator who
         # signed up midweek could lose the trial before recording at all.
@@ -150,6 +161,18 @@ def create_or_update_user(google_id, email, name, picture_url):
         else:
             new_id = db.execute(sql, params).lastrowid
         db.commit()
+        if AUTO_DEMO_SIGNUPS and not is_bootstrap_admin:
+            # Not set_user_tier('demo'): that sets has_clipping=0 and
+            # has_audio=0, so the upload and audio routes refuse the user and
+            # a demo user couldn't try anything. Enable both explicitly; demo
+            # limits still apply via video_tier/audio_tier='demo'.
+            db.execute(
+                "UPDATE users SET video_tier='demo', audio_tier='demo', "
+                "has_clipping=1, has_audio=1, clipping_monthly_cap=3, "
+                "audio_monthly_cap=3 WHERE id=?",
+                (new_id,)
+            )
+            db.commit()
         return get_user_by_id(new_id)
 
 
