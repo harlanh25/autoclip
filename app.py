@@ -3533,8 +3533,15 @@ def sync_audio_config_now(config_id):
     subprocess died instantly, output went to DEVNULL, and only Popen() was
     checked, so the button reported success and did nothing until Dec 2026.
     The sync can't run here anyway: the proxy, yt-dlp and Deno live on the VM.
-    So this only sets sync_requested_at, and autoclip-sync-now.timer on the VM
-    picks it up within a minute (podcast_sync_worker.py --pending-requests).
+    So this only inserts an audio_sync_runs row with status='requested', and
+    autoclip-sync-now.timer on the VM picks it up within a minute
+    (podcast_sync_worker.py --pending-requests).
+
+    Why a runs row and not a new column: the first version added
+    audio_sync_configs.sync_requested_at, but the app's DB user (autoclip_app)
+    doesn't own the tables (postgres does), so the ALTER was refused in prod on
+    Dec 15 2026. Inserting rows needs no schema change, and nothing else reads
+    audio_sync_runs except the 'running' check below.
     """
     user = autoclip_auth.get_current_user()
     ok, resp = _audio_gate(user)
@@ -3556,14 +3563,20 @@ def sync_audio_config_now(config_id):
         return jsonify({'error': 'A sync is already running for this config. Try again in a few minutes.'}), 409
     if not row['is_active']:
         return jsonify({'error': 'This sync is paused. Turn it on before syncing.'}), 409
+    already = db.execute(
+        "SELECT id FROM audio_sync_runs WHERE config_id=? AND status='requested' LIMIT 1",
+        (config_id,)
+    ).fetchone()
+    if already:
+        # Double-click or impatient re-press: one queued request is enough.
+        return jsonify({'status': 'queued'})
     try:
         db.execute(
-            "UPDATE audio_sync_configs SET sync_requested_at=CURRENT_TIMESTAMP WHERE id=?",
+            "INSERT INTO audio_sync_runs (config_id, status) VALUES (?, 'requested')",
             (config_id,)
         )
         db.commit()
     except Exception as e:
-        # Most likely cause: the sync_requested_at column migration hasn't run.
         # warning, not info: info is discarded on Cloud Run.
         try:
             db.rollback()  # Postgres leaves the connection unusable otherwise

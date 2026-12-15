@@ -730,7 +730,8 @@ def process_config(conn, config: dict) -> int:
 # died instantly, and because output went to DEVNULL and only Popen() was
 # checked, the button returned success and did nothing for three months.
 #
-# Now the web app only writes audio_sync_configs.sync_requested_at, and a
+# Now the web app only inserts an audio_sync_runs row with status='requested'
+# (not a new column: the app's DB user can't ALTER tables, see app.py), and a
 # one-minute systemd timer on the VM (autoclip-sync-now.timer) runs this
 # script with --pending-requests to pick those up. The VM is the only place
 # that has the residential proxy, yt-dlp and Deno, so the work has to run here.
@@ -765,8 +766,8 @@ def run_pending_requests():
     """Process configs whose Sync Now button was pressed. Called every minute."""
     conn = get_db()
     pending = conn.execute(
-        "SELECT id FROM audio_sync_configs "
-        "WHERE sync_requested_at IS NOT NULL ORDER BY sync_requested_at"
+        "SELECT config_id, MIN(started_at) AS requested_at FROM audio_sync_runs "
+        "WHERE status = 'requested' GROUP BY config_id ORDER BY requested_at"
     ).fetchall()
     if not pending:
         # Silent on purpose: this runs 1,440 times a day and an empty poll
@@ -788,14 +789,17 @@ def run_pending_requests():
 
     try:
         for row in pending:
-            config_id = row["id"]
+            config_id = row["config_id"]
             # Claim before running: clearing the flag first means a crash
             # mid-sync drops the request rather than retrying it every minute
             # forever. A dropped request costs nothing, the hourly run still
             # covers the config.
+            # The request row is closed as 'picked_up'; process_config writes
+            # its own 'running' row for the actual sync.
             claimed = conn.execute(
-                "UPDATE audio_sync_configs SET sync_requested_at = NULL "
-                "WHERE id = ? AND sync_requested_at IS NOT NULL",
+                "UPDATE audio_sync_runs SET status = 'picked_up', "
+                "finished_at = CURRENT_TIMESTAMP "
+                "WHERE config_id = ? AND status = 'requested'",
                 (config_id,),
             ).rowcount
             conn.commit()
