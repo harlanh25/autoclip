@@ -167,6 +167,12 @@ def google_callback():
     # Create or update the user
     user = db.create_or_update_user(google_id, email, name, picture)
 
+    # Marked as spam on the admin page (2026-12-15): refuse before a session
+    # is set. .get() so this is harmless before users.blocked_at exists.
+    if user.get('blocked_at'):
+        session.clear()
+        return "This account can't sign in to AutoClip.", 403
+
     # Set session
     session.permanent = True
     session['user_id'] = user['id']

@@ -43,6 +43,7 @@
   .badge-approved { background: rgba(52,168,83,0.15); color: #4ade80; }
   .badge-pending { background: rgba(234,179,8,0.15); color: #fbbf24; }
   .badge-admin { background: rgba(37,99,235,0.2); color: var(--accent-light); }
+  .badge-spam { background: rgba(239,68,68,0.15); color: #f87171; }
   .badge-member { background: rgba(107,107,138,0.15); color: var(--muted); }
 
   .actions { display: flex; gap: 0.5rem; }
@@ -94,7 +95,9 @@
           </div>
         </td>
         <td>
-          {% if u.is_approved %}
+          {% if u.blocked_at %}
+            <span class="badge badge-spam">Spam</span>
+          {% elif u.is_approved %}
             <span class="badge badge-approved">Approved</span>
           {% else %}
             <span class="badge badge-pending">Pending</span>
@@ -135,7 +138,9 @@
         <td style="color: var(--muted); font-size: 0.85rem;">{{ u.created_at.strftime('%Y-%m-%d') if u.created_at is not string else (u.created_at.split('T')[0] if 'T' in u.created_at else u.created_at.split(' ')[0]) }}</td>
         <td>
           <div class="actions">
-            {% if not u.is_approved %}
+            {% if u.blocked_at %}
+              <button class="btn-sm" onclick="unblockUser({{ u.id }})">Unblock</button>
+            {% elif not u.is_approved %}
               <button class="btn-sm approve" onclick="approveUser({{ u.id }})">Approve</button>
             {% else %}
               <button class="btn-sm danger" onclick="unapproveUser({{ u.id }})">Unapprove</button>
@@ -144,6 +149,12 @@
               <button class="btn-sm" onclick="setRole({{ u.id }}, 'member')">Demote</button>
             {% elif u.role != 'admin' %}
               <button class="btn-sm" onclick="setRole({{ u.id }}, 'admin')">Promote</button>
+            {% endif %}
+            {% if u.id != current_user.id and u.role != 'admin' %}
+              {% if not u.blocked_at %}
+              <button class="btn-sm danger" onclick="markSpam({{ u.id }})">Mark spam</button>
+              {% endif %}
+              <button class="btn-sm danger" onclick="deleteUser({{ u.id }})">Delete</button>
             {% endif %}
           </div>
         </td>
@@ -161,6 +172,57 @@ async function approveUser(id) {
 async function unapproveUser(id) {
   if (!confirm('Revoke this user\'s access?')) return;
   await fetch(`/api/admin/users/${id}/unapprove`, { method: 'POST' });
+  window.location.reload();
+}
+// Delete asks the server first what would go, so the "are you sure?"
+// names the account and shows anything that blocks it (admin, live
+// Stripe subscription, owned channel, running publish job).
+async function deleteUser(id) {
+  const pr = await fetch(`/api/admin/users/${id}/delete`);
+  const plan = await pr.json();
+  if (!pr.ok) { alert(plan.error || 'Could not check this user.'); return; }
+  const who = plan.user.email + (plan.user.name ? ` (${plan.user.name})` : '');
+  if (plan.blockers.length) {
+    alert(`Can't delete ${who}:\n\n- ` + plan.blockers.join('\n- '));
+    return;
+  }
+  const c = plan.counts;
+  const msg = `Are you sure you want to permanently delete ${who}?\n\n` +
+    `This removes their account, ${c.podcast_syncs} podcast sync(s) and ` +
+    `${c.sessions} session(s), and their access to ${c.channel_memberships} channel(s). ` +
+    `Shared channels and other users' data are not touched.\n\nThis cannot be undone.`;
+  if (!confirm(msg)) return;
+  const r = await fetch(`/api/admin/users/${id}/delete`, { method: 'POST' });
+  const j = await r.json();
+  if (!r.ok) { alert('Delete failed: ' + (j.error || 'unknown')); return; }
+  document.getElementById(`user-row-${id}`).remove();
+}
+// Mark spam: same purge as Delete, but the account stays blocked so the
+// same Google sign-in can't come back as a fresh demo user.
+async function markSpam(id) {
+  const pr = await fetch(`/api/admin/users/${id}/delete`);
+  const plan = await pr.json();
+  if (!pr.ok) { alert(plan.error || 'Could not check this user.'); return; }
+  const who = plan.user.email + (plan.user.name ? ` (${plan.user.name})` : '');
+  if (plan.blockers.length) {
+    alert(`Can't mark ${who} as spam:\n\n- ` + plan.blockers.join('\n- '));
+    return;
+  }
+  const c = plan.counts;
+  const msg = `Are you sure ${who} is spam?\n\n` +
+    `This blocks them from signing in again and removes ${c.podcast_syncs} podcast sync(s), ` +
+    `${c.sessions} session(s) and their access to ${c.channel_memberships} channel(s). ` +
+    `Shared channels and other users' data are not touched.\n\n` +
+    `The block can be lifted later, but the removed data can't be restored.`;
+  if (!confirm(msg)) return;
+  const r = await fetch(`/api/admin/users/${id}/spam`, { method: 'POST' });
+  const j = await r.json();
+  if (!r.ok) { alert('Failed: ' + (j.error || 'unknown')); return; }
+  window.location.reload();
+}
+async function unblockUser(id) {
+  if (!confirm('Lift the spam block? They will still need approving.')) return;
+  await fetch(`/api/admin/users/${id}/unblock`, { method: 'POST' });
   window.location.reload();
 }
 async function setRole(id, role) {

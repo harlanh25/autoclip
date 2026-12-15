@@ -196,6 +196,198 @@ def set_user_role(user_id, role):
     get_db().commit()
 
 
+# --- Deleting a user (admin "Delete" button, added 2026-12-15) ---
+#
+# Why this exists: until now the admin page could only approve/unapprove,
+# so spam signups (AUTO_DEMO_SIGNUPS auto-approves everyone into a demo)
+# sat in the users table forever. Deleting has to be conservative because
+# several things a user touches are shared with other users:
+#   - channels: shared via user_channels (TJ on the founder channels).
+#     A channel the user OWNS is a blocker - deleting it needs the
+#     disconnect flow on the Channels tab, which revokes the Google token.
+#   - sessions: visible to anyone granted the session's channel, so only
+#     sessions on a channel nobody else can see are deleted. Sessions on a
+#     shared channel are left for the 30-day retention job.
+#   - thumbnails_library / ads: belong to the channel, not the uploader;
+#     only created_by_user_id is cleared.
+# Every child row is removed explicitly rather than trusting ON DELETE
+# CASCADE: checked 2026-12-15, prod Postgres has NO foreign keys at all
+# (migrated from SQLite), so nothing cascades and nothing blocks.
+
+ACTIVE_STRIPE_STATUSES = ('active', 'trialing', 'past_due', 'unpaid', 'incomplete')
+
+
+def _shared_channel_yt_ids(db, user_id):
+    """youtube_channel_ids of channels this user can see AND someone else can."""
+    rows = db.execute(
+        "SELECT DISTINCT c.youtube_channel_id FROM channels c "
+        "JOIN user_channels mine ON mine.channel_id = c.id AND mine.user_id = ? "
+        "JOIN user_channels other ON other.channel_id = c.id AND other.user_id <> ?",
+        (user_id, user_id)
+    ).fetchall()
+    return {r['youtube_channel_id'] for r in rows}
+
+
+def _deletable_session_ids(db, user_id):
+    """Sessions owned by the user that no other user can reach.
+
+    sessions only exists in Postgres (Phase 3.5a), hence data->>.
+    """
+    if not is_postgres():
+        return []
+    shared = _shared_channel_yt_ids(db, user_id)
+    rows = db.execute(
+        "SELECT session_id, data->>'channel_youtube_id' AS yt FROM sessions "
+        "WHERE data->>'owner_user_id' = ?",
+        (str(user_id),)
+    ).fetchall()
+    return [r['session_id'] for r in rows if not r['yt'] or r['yt'] not in shared]
+
+
+def user_delete_plan(user_id, acting_admin_id):
+    """What deleting this user would do, and anything that blocks it.
+
+    Read-only. The admin page shows this in the "are you sure?" dialog and
+    delete_user() re-runs it, so the blockers are enforced server-side too.
+    """
+    db = get_db()
+    u = get_user_by_id(user_id)
+    if not u:
+        return None
+    blockers = []
+    if u['id'] == acting_admin_id:
+        blockers.append("You can't delete your own account.")
+    if u.get('role') == 'admin':
+        blockers.append('This user is an admin. Demote them first.')
+    if u.get('stripe_subscription_id') and (u.get('subscription_status') or '') in ACTIVE_STRIPE_STATUSES:
+        # Deleting the row would leave Stripe billing a customer we can no
+        # longer match to an account.
+        blockers.append('They have a live Stripe subscription (%s). Cancel it in Stripe first.'
+                        % u.get('subscription_status'))
+    owned = db.execute(
+        "SELECT id, title FROM channels WHERE owner_user_id = ? "
+        "UNION SELECT c.id, c.title FROM channels c JOIN user_channels uc "
+        "ON uc.channel_id = c.id WHERE uc.user_id = ? AND uc.role = 'owner'",
+        (user_id, user_id)
+    ).fetchall()
+    if owned:
+        blockers.append('They own channel(s): %s. Disconnect and delete those on the Channels tab first.'
+                        % ', '.join(r['title'] for r in owned))
+    active_jobs = db.execute(
+        "SELECT COUNT(*) FROM publish_jobs WHERE user_id = ? AND status IN ('pending','running')",
+        (user_id,)
+    ).fetchone()[0]
+    if active_jobs:
+        blockers.append('%d publish job(s) are still running. Wait for them to finish.' % active_jobs)
+
+    config_ids = [r['id'] for r in db.execute(
+        "SELECT id FROM audio_sync_configs WHERE user_id = ?", (user_id,)).fetchall()]
+    session_ids = _deletable_session_ids(db, user_id)
+    member_of = db.execute(
+        "SELECT COUNT(*) FROM user_channels WHERE user_id = ?", (user_id,)).fetchone()[0]
+    return {
+        'user': {'id': u['id'], 'email': u['email'], 'name': u.get('name')},
+        'blockers': blockers,
+        'config_ids': config_ids,
+        'session_ids': session_ids,
+        'counts': {
+            'podcast_syncs': len(config_ids),
+            'sessions': len(session_ids),
+            'channel_memberships': member_of,
+        },
+    }
+
+
+def _purge_user_data(db, user_id, plan):
+    """Remove everything only this user owns. Caller commits or rolls back."""
+    if True:
+        for cid in plan['config_ids']:
+            db.execute("DELETE FROM audio_synced_episodes WHERE config_id = ?", (cid,))
+            db.execute("DELETE FROM audio_sync_runs WHERE config_id = ?", (cid,))
+        db.execute("DELETE FROM audio_sync_configs WHERE user_id = ?", (user_id,))
+        for sid in plan['session_ids']:
+            db.execute("DELETE FROM publish_jobs WHERE session_id = ?", (sid,))
+            db.execute("DELETE FROM sessions WHERE session_id = ?", (sid,))
+        # Any other publish_jobs rows are finished history (running ones
+        # block the delete). Prod has no FK on publish_jobs.user_id, so
+        # these would otherwise point at a user id that no longer exists.
+        db.execute("DELETE FROM publish_jobs WHERE user_id = ?", (user_id,))
+        db.execute("DELETE FROM usage_monthly WHERE user_id = ?", (user_id,))
+        # Backs the per-segment thumbnail cap (plans.py); meaningless once
+        # their sessions are gone. Not in schema.sql - found in prod.
+        db.execute("DELETE FROM thumbnail_generations WHERE user_id = ?", (user_id,))
+        db.execute("UPDATE thumbnails_library SET created_by_user_id = NULL WHERE created_by_user_id = ?", (user_id,))
+        db.execute("UPDATE ads SET created_by_user_id = NULL WHERE created_by_user_id = ?", (user_id,))
+        db.execute("DELETE FROM user_channels WHERE user_id = ?", (user_id,))
+
+
+def _checked_plan(user_id, acting_admin_id):
+    plan = user_delete_plan(user_id, acting_admin_id)
+    if plan is None:
+        raise LookupError('user not found')
+    if plan['blockers']:
+        raise ValueError(' '.join(plan['blockers']))
+    return plan
+
+
+def delete_user(user_id, acting_admin_id):
+    """Delete a user and everything only they own, in one transaction.
+
+    Returns the plan dict. Raises ValueError with the blockers if any.
+    Note a deleted user can sign in again and AUTO_DEMO_SIGNUPS gives them
+    a fresh demo account - use mark_user_spam() to keep someone out.
+    """
+    plan = _checked_plan(user_id, acting_admin_id)
+    db = get_db()
+    try:
+        _purge_user_data(db, user_id, plan)
+        # usage_events goes only on a full delete. The margin report is
+        # FROM users LEFT JOIN usage_events, so once the user row is gone
+        # their costs drop out of the report anyway; keeping the rows would
+        # just leave orphans. Mark-spam keeps the row, so it keeps these.
+        db.execute("DELETE FROM usage_events WHERE user_id = ?", (user_id,))
+        db.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return plan
+
+
+def mark_user_spam(user_id, acting_admin_id):
+    """Purge a user's data like delete_user, but keep the users row as a
+    tombstone with blocked_at set and is_approved=0.
+
+    Why keep the row: users.google_id is UNIQUE and create_or_update_user
+    only auto-approves NEW rows, so while the row exists the same Google
+    account can never get a fresh demo trial. auth.google_callback refuses
+    sign-in when blocked_at is set. Needs users.blocked_at
+    (schema_spam_block.sql, run as postgres) - without it the UPDATE fails
+    and the transaction rolls back, leaving the user untouched.
+    """
+    plan = _checked_plan(user_id, acting_admin_id)
+    db = get_db()
+    try:
+        _purge_user_data(db, user_id, plan)
+        db.execute(
+            "UPDATE users SET is_approved = 0, blocked_at = CURRENT_TIMESTAMP, "
+            "video_tier = 'demo', audio_tier = 'demo', has_clipping = 0, has_audio = 0, "
+            "trial_expires_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (user_id,)
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return plan
+
+
+def unblock_user(user_id):
+    """Undo mark_user_spam's block. Does not re-approve; use Approve for that."""
+    get_db().execute("UPDATE users SET blocked_at = NULL WHERE id = ?", (user_id,))
+    get_db().commit()
+
+
 # --- Channel helpers ---
 
 def get_channel_by_youtube_id(youtube_channel_id):

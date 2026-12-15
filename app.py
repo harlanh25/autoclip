@@ -3266,6 +3266,69 @@ def admin_unapprove_user(user_id):
     return jsonify({'status': 'unapproved'})
 
 
+# Admin "Delete" button for spam signups (2026-12-15). GET returns what a
+# delete would remove plus anything blocking it, for the confirm dialog;
+# POST deletes. The blockers (self, admins, live Stripe subscription,
+# owned channels, running publish jobs) are re-checked inside
+# autoclip_db.delete_user, so the dialog is not the only guard.
+@app.route('/api/admin/users/<int:user_id>/delete', methods=['GET', 'POST'])
+def admin_delete_user(user_id):
+    user = autoclip_auth.get_current_user()
+    if not user or user['role'] != 'admin':
+        return jsonify({'error': 'admin only'}), 403
+    if request.method == 'GET':
+        plan = autoclip_db.user_delete_plan(user_id, user['id'])
+        if plan is None:
+            return jsonify({'error': 'User not found'}), 404
+        return jsonify({k: plan[k] for k in ('user', 'blockers', 'counts')})
+    try:
+        plan = autoclip_db.delete_user(user_id, user['id'])
+    except LookupError:
+        return jsonify({'error': 'User not found'}), 404
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 409
+    except Exception as e:
+        app.logger.exception('delete user %s failed', user_id)
+        return jsonify({'error': 'Delete failed, nothing was changed: %s' % e}), 500
+    # warning, not info: info is discarded in production and this is the
+    # only record of who deleted whom.
+    app.logger.warning('USER DELETED: id=%s email=%s by admin %s, counts=%s',
+                       user_id, plan['user']['email'], user['id'], plan['counts'])
+    return jsonify({'status': 'deleted', 'counts': plan['counts']})
+
+
+# "Mark as spam" (2026-12-15): Harlan's ask after the Delete button - a
+# deleted spammer could sign straight back in and get a new demo trial.
+# Same purge and blockers as delete, but the row stays, blocked.
+@app.route('/api/admin/users/<int:user_id>/spam', methods=['POST'])
+def admin_mark_user_spam(user_id):
+    user = autoclip_auth.get_current_user()
+    if not user or user['role'] != 'admin':
+        return jsonify({'error': 'admin only'}), 403
+    try:
+        plan = autoclip_db.mark_user_spam(user_id, user['id'])
+    except LookupError:
+        return jsonify({'error': 'User not found'}), 404
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 409
+    except Exception as e:
+        app.logger.exception('mark spam %s failed', user_id)
+        return jsonify({'error': 'Failed, nothing was changed: %s' % e}), 500
+    app.logger.warning('USER MARKED SPAM: id=%s email=%s by admin %s, counts=%s',
+                       user_id, plan['user']['email'], user['id'], plan['counts'])
+    return jsonify({'status': 'blocked', 'counts': plan['counts']})
+
+
+@app.route('/api/admin/users/<int:user_id>/unblock', methods=['POST'])
+def admin_unblock_user(user_id):
+    user = autoclip_auth.get_current_user()
+    if not user or user['role'] != 'admin':
+        return jsonify({'error': 'admin only'}), 403
+    autoclip_db.unblock_user(user_id)
+    app.logger.warning('USER UNBLOCKED: id=%s by admin %s', user_id, user['id'])
+    return jsonify({'status': 'unblocked'})
+
+
 @app.route('/api/admin/users/<int:user_id>/role', methods=['POST'])
 def admin_set_user_role(user_id):
     user = autoclip_auth.get_current_user()
