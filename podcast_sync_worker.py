@@ -233,6 +233,347 @@ def download_audio(video_id: str, out_path: str) -> str:
 
 
 # ----------------------------------------------------------------------
+# Audio-only ads
+# ----------------------------------------------------------------------
+# Added 2026-12 to pilot podcast-only ads on State of the State. The ad is
+# stitched into the MP3 we upload, so it reaches the podcast feed and never
+# the YouTube video. Which episodes get an ad is decided by playlist: a
+# customer who wants ads on some episodes creates a second sync config with
+# its own playlist and turns the audio ad on for that config only. Keeping a video
+# out of both playlists is the customer's job - dedup is per config_id, so a
+# video in both would publish twice to the same show (accepted 2026-12-15).
+#
+# Which ad: the one marked "Audio Ad" in the channel's Ad Library
+# (channel_ad_config.audio_ad_id). Where it goes: audio_sync_configs.
+# audio_ad_position - 'pre', 'post', 'mid' (pause nearest the middle) or
+# 'describe' (customer's words in audio_ad_instruction, located via a
+# Whisper transcript + Claude); NULL = no ad, which is every config that
+# existed before this change.
+
+def _fetch_channel_audio_ad(conn, channel_id, dest_path):
+    """Download the channel's Audio Ad to dest_path.
+
+    Raises when the channel has none rather than publishing without it: a
+    config that asks for an ad should never go out ad-free by accident (for
+    example after someone clicks None in the Ad Library), and a failure
+    retries next sync like any other. The join on channel_id keeps a stale
+    id from pulling another customer's ad.
+    """
+    row = conn.execute(
+        "SELECT a.gcs_key FROM channel_ad_config c "
+        "JOIN ads a ON a.id = c.audio_ad_id AND a.channel_id = c.channel_id "
+        "WHERE c.channel_id=?",
+        (channel_id,),
+    ).fetchone()
+    if not row:
+        raise RuntimeError(
+            f"audio ad is on for this sync but channel {channel_id} has no "
+            f"ad marked 'Audio Ad' in the Ad Library")
+    # Imported here so configs without ads never need the GCS client.
+    import gcs_helper
+    gcs_helper.download_file(row["gcs_key"], dest_path)
+    return dest_path
+
+
+def _audio_params(path):
+    """(sample_rate, channels) of a file's first audio stream."""
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0",
+         "-show_entries", "stream=sample_rate,channels", "-of", "csv=p=0", path],
+        capture_output=True, text=True, timeout=60)
+    try:
+        rate, ch = (r.stdout or "").strip().split(",")[:2]
+        return int(rate), int(ch)
+    except Exception:
+        raise RuntimeError(f"could not read audio params of {os.path.basename(path)}")
+
+
+def insert_audio_ads(episode_path, out_path, preroll=None, postroll=None,
+                     midroll=None, mid_at=None):
+    """Write episode_path with optional pre/mid/post-roll ads to out_path (MP3).
+
+    Uses the concat *filter* and re-encodes the whole file rather than
+    stream-copying with the concat demuxer. Copy-concat of MP3s leaves the
+    first file's Xing/VBR header in place, so players and hosts report the
+    wrong duration - and the Spreaker duration log is how we caught the
+    2026-09-30 truncation, so it has to stay trustworthy. Ads are
+    customer-uploaded at any rate/layout (often video files), so each input
+    is resampled to the episode's own rate and channel count first.
+
+    A mid-roll splits the episode at mid_at seconds: the episode is opened
+    twice and atrim'd into a head and a tail, with the ad between them.
+    """
+    if midroll and mid_at is None:
+        raise RuntimeError("midroll given without mid_at")
+    if not (preroll or postroll or midroll):
+        raise RuntimeError("insert_audio_ads called with no ads")
+    rate, ch = _audio_params(episode_path)
+    layout = "mono" if ch == 1 else "stereo"
+    af = f"aresample={rate},aformat=sample_fmts=fltp:channel_layouts={layout}"
+
+    inputs = [episode_path]
+    chain = []          # (input index, optional atrim) in play order
+
+    def _add(path):
+        inputs.append(path)
+        return len(inputs) - 1
+
+    if preroll:
+        chain.append((_add(preroll), None))
+    if midroll:
+        chain.append((0, f"atrim=end={mid_at:.3f}"))
+        chain.append((_add(midroll), None))
+        chain.append((_add(episode_path), f"atrim=start={mid_at:.3f}"))
+    else:
+        chain.append((0, None))
+    if postroll:
+        chain.append((_add(postroll), None))
+
+    args = ["ffmpeg", "-y", "-v", "error"]
+    for p in inputs:
+        args += ["-i", p]
+    parts = []
+    for k, (i, trim) in enumerate(chain):
+        pre = (trim + ",asetpts=PTS-STARTPTS,") if trim else ""
+        parts.append(f"[{i}:a:0]{pre}{af}[a{k}]")
+    n = len(chain)
+    fc = ";".join(parts) + ";" + "".join(f"[a{k}]" for k in range(n)) + \
+        f"concat=n={n}:v=0:a=1[out]"
+    # -q:a 0 matches what yt-dlp is asked for (--audio-quality 0).
+    args += ["-filter_complex", fc, "-map", "[out]",
+             "-c:a", "libmp3lame", "-q:a", "0", out_path]
+    r = subprocess.run(args, capture_output=True, text=True, timeout=1800)
+    if r.returncode != 0:
+        raise RuntimeError(f"ffmpeg ad insert failed: {(r.stderr or '')[-500:]}")
+
+    # Same spirit as the 95% download check: never publish a file whose
+    # length we cannot account for.
+    want = sum((_probe_duration(p) or 0) for p in (episode_path, preroll, midroll, postroll) if p)
+    got = _probe_duration(out_path)
+    if not got or abs(got - want) > max(2.0, want * 0.01):
+        raise RuntimeError(
+            f"ad insert length mismatch: got {got}s, expected ~{want:.1f}s")
+    return out_path
+
+
+def _silences(path, start, end, noise="-35dB", min_len=0.5):
+    """(silence_start, silence_end) pairs between start and end seconds."""
+    import re as _re
+    r = subprocess.run(
+        ["ffmpeg", "-v", "info", "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}",
+         "-i", path, "-vn", "-af", f"silencedetect=noise={noise}:d={min_len}",
+         "-f", "null", "-"],
+        capture_output=True, text=True, timeout=600)
+    starts = [float(x) for x in _re.findall(r"silence_start: (-?\d+\.?\d*)", r.stderr or "")]
+    ends = [float(x) for x in _re.findall(r"silence_end: (\d+\.?\d*)", r.stderr or "")]
+    return [(start + a, start + b) for a, b in zip(starts, ends)]
+
+
+def _snap_to_pause(path, target, before=2.0, after=8.0):
+    """Middle of the pause nearest target (searching target-before ..
+    target+after), or target itself when there is no pause.
+
+    Cutting mid-word is the thing listeners notice, so even a guessed spot
+    gets moved into the nearest gap in speech.
+    """
+    lo = max(0.0, target - before)
+    gaps = _silences(path, lo, target + after)
+    if not gaps:
+        return target
+    mids = [(a + b) / 2.0 for a, b in gaps]
+    return min(mids, key=lambda m: abs(m - target))
+
+
+def auto_mid_position(path, duration):
+    """'Choose a spot in the middle for me': the pause closest to the
+    halfway point, looking within 10% of the episode either side.
+
+    Falls back to the exact midpoint if the window has no pause at all
+    (wall-to-wall music, say) - a slightly rough cut beats holding the
+    episode back.
+    """
+    half = duration / 2.0
+    span = max(60.0, duration * 0.10)
+    gaps = _silences(path, max(0.0, half - span), min(duration, half + span))
+    if not gaps:
+        return half
+    # Prefer longer pauses a little: a 1.5s gap is more likely a segment
+    # break than a breath, at the cost of moving a bit further from centre.
+    def score(g):
+        a, b = g
+        return abs((a + b) / 2.0 - half) - 20.0 * min(b - a, 3.0)
+    a, b = min(gaps, key=score)
+    return (a + b) / 2.0
+
+
+def _api_key(name):
+    """An API key from the environment, else from Secret Manager.
+
+    The VM's sync env has never held OpenAI/Anthropic keys (checked
+    2026-12-15) - only the web app used them, from Secret Manager. Reading
+    the same secrets here keeps the keys out of plain-text files on the VM
+    (the YouTube key in the unit file is already a known exposure) and means
+    a rotation only happens in one place. Uses the REST API through
+    google-auth, which google-cloud-storage already installs, so no new
+    package. Needs roles/secretmanager.secretAccessor for the VM's service
+    account on each secret.
+    """
+    val = os.environ.get(name)
+    if val:
+        return val
+    import base64
+    import google.auth
+    from google.auth.transport.requests import AuthorizedSession
+    creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    url = ("https://secretmanager.googleapis.com/v1/projects/youtube-podcast-sync-502121/"
+           f"secrets/{name}/versions/latest:access")
+    r = AuthorizedSession(creds).get(url, timeout=30)
+    if not r.ok:
+        raise RuntimeError(f"could not read {name} from Secret Manager: {r.status_code} {r.text[:200]}")
+    return base64.b64decode(r.json()["payload"]["data"]).decode().strip()
+
+
+# Transcription for the "describe where" option. Same Whisper settings as
+# app.py's /api/transcribe so the two behave alike.
+def transcribe_for_placement(path, tmpdir):
+    """Timestamped Whisper segments [{start, end, text}] for a whole episode.
+
+    Downmixed to 16 kHz mono 32 kbps and cut into 20-minute chunks: the
+    Whisper API rejects files over 25 MB, and a 90-minute episode at
+    yt-dlp's quality is ~100 MB.
+    """
+    from openai import OpenAI
+    client = OpenAI(api_key=_api_key("OPENAI_API_KEY"))
+    dur = _probe_duration(path) or 0.0
+    segs, start, i = [], 0.0, 0
+    while start < dur:
+        chunk = os.path.join(tmpdir, f"wchunk_{i}.mp3")
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-t", "1200",
+             "-i", path, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", chunk],
+            capture_output=True, text=True, timeout=600)
+        if r.returncode != 0:
+            raise RuntimeError(f"could not cut audio for transcription: {r.stderr[-300:]}")
+        with open(chunk, "rb") as f:
+            resp = client.audio.transcriptions.create(
+                model="whisper-1", file=f, language="en", temperature=0,
+                response_format="verbose_json", timestamp_granularities=["segment"])
+        for sg in resp.segments:
+            txt = (sg.text or "").strip()
+            if txt:
+                segs.append({"start": sg.start + start, "end": sg.end + start, "text": txt})
+        os.remove(chunk)
+        start += 1200.0
+        i += 1
+    return segs
+
+
+def _norm(t):
+    import re as _re
+    return _re.sub(r"[^a-z0-9 ]+", "", (t or "").lower()).strip()
+
+
+def _find_quote_end(segs, quote):
+    """End time of the transcript line(s) containing quote, or None.
+
+    Same reasoning as app.py's _snap_to_quote: models are unreliable at
+    turning [MM:SS] into seconds (a six-minute drift was seen on a real
+    episode), so the model quotes the words and we look up the time.
+    """
+    q = _norm(quote)
+    if len(q) < 12:
+        return None
+    lines = [(_norm(s["text"]), s) for s in segs]
+    for txt, s in lines:
+        if q in txt:
+            return float(s["end"])
+    for i in range(len(lines)):
+        joined = lines[i][0]
+        for j in range(i + 1, min(i + 6, len(lines))):
+            joined += " " + lines[j][0]
+            if q in joined:
+                return float(lines[j][1]["end"])
+    words = q.split()
+    if len(words) >= 5:
+        tail = " ".join(words[-5:])
+        for txt, s in lines:
+            if tail in txt:
+                return float(s["end"])
+    return None
+
+
+AD_PLACEMENT_MODEL = os.environ.get("AUTOCLIP_AD_PLACEMENT_MODEL", "claude-opus-5-5")
+
+
+def describe_position(segs, instruction, conn=None, user_id=None):
+    """Seconds where the customer's description says the ad goes, or None.
+
+    Claude reads the timestamped transcript and returns the exact words
+    spoken just before the spot ("right after the PrizePicks ad read" ->
+    the last sentence of that read). None means it could not find the
+    spot in this episode; the caller decides what to do then.
+    """
+    import json as _json
+    import anthropic
+    lines = []
+    for s in segs:
+        m, sec = divmod(int(s["start"]), 60)
+        lines.append(f"[{m:02d}:{sec:02d}] {s['text']}")
+    prompt = (
+        "Below is the timestamped transcript of a podcast episode. The show's "
+        "producer wants an audio ad inserted into this episode and described "
+        "where it should go:\n\n"
+        f"<placement_instruction>\n{instruction}\n</placement_instruction>\n\n"
+        "Find the moment in this episode that matches the instruction. Return "
+        "the last few words spoken immediately BEFORE the ad should start, "
+        "copied exactly from one transcript line (at least 6 words, no "
+        "timestamp). If nothing in this episode matches the instruction, set "
+        "found to false and leave quote empty - do not guess a different "
+        "spot.\n\n<transcript>\n" + "\n".join(lines) + "\n</transcript>")
+    client = anthropic.Anthropic(api_key=_api_key("ANTHROPIC_API_KEY"))
+    resp = client.messages.create(
+        model=AD_PLACEMENT_MODEL,
+        max_tokens=16000,
+        output_config={
+            "effort": "medium",
+            "format": {"type": "json_schema", "schema": {
+                "type": "object",
+                "properties": {
+                    "found": {"type": "boolean"},
+                    "quote": {"type": "string"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["found", "quote", "reason"],
+                "additionalProperties": False,
+            }},
+        },
+        messages=[{"role": "user", "content": prompt}],
+    )
+    if conn is not None and user_id is not None:
+        # costs.record_claude_text prices at Sonnet 5 rates; this call may
+        # run on Opus 5.5 ($4/$20 per MTok), so record the real figure.
+        try:
+            import costs
+            u = resp.usage
+            costs.record(conn, user_id, "gpt_text",
+                         u.input_tokens * 4e-6 + u.output_tokens * 20e-6,
+                         quantity=u.input_tokens + u.output_tokens, unit="tok",
+                         detail=f"{AD_PLACEMENT_MODEL} ad placement in={u.input_tokens} out={u.output_tokens}")
+        except Exception:
+            log.warning("ad placement cost record failed", exc_info=True)
+    if resp.stop_reason != "end_turn":
+        log.warning("ad placement: model stopped with %s", resp.stop_reason)
+        return None
+    text = next((b.text for b in resp.content if b.type == "text"), "")
+    data = _json.loads(text)
+    log.info("ad placement: found=%s quote=%r reason=%r",
+             data.get("found"), data.get("quote"), data.get("reason"))
+    if not data.get("found"):
+        return None
+    return _find_quote_end(segs, data.get("quote") or "")
+
+
+# ----------------------------------------------------------------------
 # Transistor helpers
 # ----------------------------------------------------------------------
 
@@ -647,6 +988,55 @@ def process_config(conn, config: dict) -> int:
                             f"Will retry next sync.")
                     log.info(f"[cfg={config_id}]   {video_id}: length OK "
                              f"({_got/60:.1f}/{_want/60:.1f} min)")
+
+                    # Audio-only ads (see insert_audio_ads). Runs after the
+                    # length check so that check still measures the raw
+                    # YouTube download, not download + ads.
+                    _pos = config.get("audio_ad_position")
+                    if _pos in ("pre", "post", "mid", "describe"):
+                        _ad = _fetch_channel_audio_ad(
+                            conn, config.get("channel_id"), os.path.join(tmpdir, "audio_ad"))
+                        _with_ads = os.path.join(tmpdir, f"{video_id}_ads.mp3")
+                        _mid_at = None
+                        if _pos == "describe":
+                            _instr = (config.get("audio_ad_instruction") or "").strip()
+                            _target = None
+                            if _instr:
+                                _segs = transcribe_for_placement(mp3_path, tmpdir)
+                                try:
+                                    import costs
+                                    costs.record_whisper(conn, user_id, _got / 60.0,
+                                                             detail="whisper-1 ad placement")
+                                except Exception:
+                                    log.warning("whisper cost record failed", exc_info=True)
+                                _target = describe_position(_segs, _instr, conn, user_id)
+                            if _target is not None:
+                                _mid_at = _snap_to_pause(mp3_path, _target)
+                                log.info(f"[cfg={config_id}]   {video_id}: described spot "
+                                         f"found at {_target/60:.2f} min, cut at {_mid_at/60:.2f}")
+                            else:
+                                # The described moment is not in this episode (no
+                                # PrizePicks read this week, say). Falling back to
+                                # the middle keeps the episode on schedule and the
+                                # ad sold; failing would re-download, re-transcribe
+                                # and re-bill every hour for an episode that will
+                                # never match. Decided 2026-12-15; revisit if
+                                # customers would rather skip the ad.
+                                log.warning(f"[cfg={config_id}]   {video_id}: described ad "
+                                            f"spot not found; using auto mid-roll")
+                                _mid_at = auto_mid_position(mp3_path, _got)
+                        elif _pos == "mid":
+                            _mid_at = auto_mid_position(mp3_path, _got)
+                        insert_audio_ads(mp3_path, _with_ads,
+                                         preroll=_ad if _pos == "pre" else None,
+                                         postroll=_ad if _pos == "post" else None,
+                                         midroll=_ad if _mid_at is not None else None,
+                                         mid_at=_mid_at)
+                        log.info(f"[cfg={config_id}]   {video_id}: audio ad inserted "
+                                 f"({_pos}"
+                                 + (f" at {_mid_at/60:.2f} min" if _mid_at is not None else "")
+                                 + f", {_probe_duration(_with_ads)/60:.1f} min total)")
+                        mp3_path = _with_ads
 
                     # has_platform_ads: some destinations (Buzzsprout,
                     # Simplecast) require the podcaster to manually approve

@@ -106,6 +106,7 @@
         <div class="badges">
           {% if c.is_active %}<span class="badge badge-active">Active</span>{% else %}<span class="badge badge-inactive">Inactive</span>{% endif %}
           {% if c.has_platform_ads %}<span class="badge badge-warn">Ads → Drafts</span>{% endif %}
+          {% if c.audio_ad_position %}<span class="badge badge-active">Audio Ad: {{ {'pre':'pre-roll','post':'post-roll','mid':'mid-roll','describe':'described spot'}.get(c.audio_ad_position, c.audio_ad_position) }}</span>{% endif %}
           {% if not c.source_playlist_id %}<span class="badge badge-warn">No Playlist Set</span>{% endif %}
         </div>
       </div>
@@ -228,6 +229,23 @@
         <div class="help-text">A label shown on the config card. Optional.</div>
       </div>
     </div>
+    <!-- Audio-only ad: the channel's "Audio Ad" from the Ad Library, stitched
+         into the podcast file only. Use a separate playlist + sync for the
+         episodes that should carry it. -->
+    <div class="form-group">
+      <label>Audio Ad</label>
+      <select id="f-audio-ad" onchange="onAudioAdChange()">
+        <option value="">Off</option>
+        <option value="pre">Pre-roll (start of episode)</option>
+        <option value="post">Post-roll (end of episode)</option>
+        <option value="mid">Mid-roll (choose a spot in the middle for me)</option>
+        <option value="describe">Describe where it goes</option>
+      </select>
+      <textarea id="f-audio-ad-instr" rows="2" maxlength="500" style="display:none;margin-top:.5rem;width:100%;"
+        placeholder='e.g. Right after the PrizePicks ad read'></textarea>
+      <div class="help-text" id="f-audio-ad-instr-help" style="display:none;">We transcribe each episode and place the ad at the spot you describe. If that moment isn't in an episode, the ad goes in a natural pause near the middle instead.</div>
+      <div class="help-text">Uses the ad marked "Audio Ad" in the Ad Library for this channel. Podcast only, never added to YouTube.</div>
+    </div>
     <!-- Platform ads toggle (only relevant for hosts with an ad program) -->
     <div class="checkbox-group" id="ads-group" style="display:none;">
       <input type="checkbox" id="f-ads">
@@ -299,6 +317,9 @@ function openCreateModal() {
   document.getElementById('f-bz-name').value = '';
   // ads
   document.getElementById('f-ads').checked = false;
+  document.getElementById('f-audio-ad').value = '';
+  document.getElementById('f-audio-ad-instr').value = '';
+  onAudioAdChange();
   onPlatformChange();
   document.getElementById('modal').classList.add('open');
 }
@@ -349,6 +370,9 @@ function openEditModal(cfg) {
     document.getElementById('f-sp-name').value = cfg.destination_show_name || '';
   }
   document.getElementById('f-ads').checked = !!cfg.has_platform_ads;
+  document.getElementById('f-audio-ad').value = cfg.audio_ad_position || '';
+  document.getElementById('f-audio-ad-instr').value = cfg.audio_ad_instruction || '';
+  onAudioAdChange();
   onPlatformChange();
   document.getElementById('modal').classList.add('open');
 }
@@ -409,6 +433,12 @@ async function fetchPlaylists() {
   }
 }
 
+function onAudioAdChange() {
+  const show = document.getElementById('f-audio-ad').value === 'describe';
+  document.getElementById('f-audio-ad-instr').style.display = show ? 'block' : 'none';
+  document.getElementById('f-audio-ad-instr-help').style.display = show ? 'block' : 'none';
+}
+
 async function saveConfig() {
   const platform = document.getElementById('f-platform').value;
   const payload = {
@@ -416,7 +446,13 @@ async function saveConfig() {
     channel_id: parseInt(document.getElementById('f-channel').value) || null,
     source_playlist_id: document.getElementById('f-playlist').value.trim(),
     destination_type: platform,
+    audio_ad_position: document.getElementById('f-audio-ad').value || null,
+    audio_ad_instruction: document.getElementById('f-audio-ad-instr').value.trim() || null,
   };
+  if (payload.audio_ad_position === 'describe' && !payload.audio_ad_instruction) {
+    alert('Describe where the audio ad should go.');
+    return;
+  }
   if (platform === 'transistor') {
     const showSel = document.getElementById('f-show');
     const selectedShow = showSel.options[showSel.selectedIndex];
