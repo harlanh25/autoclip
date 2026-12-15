@@ -145,6 +145,9 @@
             {% elif u.role != 'admin' %}
               <button class="btn-sm" onclick="setRole({{ u.id }}, 'admin')">Promote</button>
             {% endif %}
+            {% if u.id != current_user.id and u.role != 'admin' %}
+              <button class="btn-sm danger" onclick="deleteUser({{ u.id }})">Delete</button>
+            {% endif %}
           </div>
         </td>
       </tr>
@@ -162,6 +165,29 @@ async function unapproveUser(id) {
   if (!confirm('Revoke this user\'s access?')) return;
   await fetch(`/api/admin/users/${id}/unapprove`, { method: 'POST' });
   window.location.reload();
+}
+// Delete asks the server first what would go, so the "are you sure?"
+// names the account and shows anything that blocks it (admin, live
+// Stripe subscription, owned channel, running publish job).
+async function deleteUser(id) {
+  const pr = await fetch(`/api/admin/users/${id}/delete`);
+  const plan = await pr.json();
+  if (!pr.ok) { alert(plan.error || 'Could not check this user.'); return; }
+  const who = plan.user.email + (plan.user.name ? ` (${plan.user.name})` : '');
+  if (plan.blockers.length) {
+    alert(`Can't delete ${who}:\n\n- ` + plan.blockers.join('\n- '));
+    return;
+  }
+  const c = plan.counts;
+  const msg = `Are you sure you want to permanently delete ${who}?\n\n` +
+    `This removes their account, ${c.podcast_syncs} podcast sync(s) and ` +
+    `${c.sessions} session(s), and their access to ${c.channel_memberships} channel(s). ` +
+    `Shared channels and other users' data are not touched.\n\nThis cannot be undone.`;
+  if (!confirm(msg)) return;
+  const r = await fetch(`/api/admin/users/${id}/delete`, { method: 'POST' });
+  const j = await r.json();
+  if (!r.ok) { alert('Delete failed: ' + (j.error || 'unknown')); return; }
+  document.getElementById(`user-row-${id}`).remove();
 }
 async function setRole(id, role) {
   await fetch(`/api/admin/users/${id}/role`, {

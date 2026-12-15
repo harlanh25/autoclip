@@ -196,6 +196,144 @@ def set_user_role(user_id, role):
     get_db().commit()
 
 
+# --- Deleting a user (admin "Delete" button, added 2026-12-15) ---
+#
+# Why this exists: until now the admin page could only approve/unapprove,
+# so spam signups (AUTO_DEMO_SIGNUPS auto-approves everyone into a demo)
+# sat in the users table forever. Deleting has to be conservative because
+# several things a user touches are shared with other users:
+#   - channels: shared via user_channels (TJ on the founder channels).
+#     A channel the user OWNS is a blocker - deleting it needs the
+#     disconnect flow on the Channels tab, which revokes the Google token.
+#   - sessions: visible to anyone granted the session's channel, so only
+#     sessions on a channel nobody else can see are deleted. Sessions on a
+#     shared channel are left for the 30-day retention job.
+#   - thumbnails_library / ads: belong to the channel, not the uploader;
+#     only created_by_user_id is cleared.
+# Every child row is removed explicitly rather than trusting ON DELETE
+# CASCADE, because prod Postgres was migrated from SQLite and its FKs are
+# not guaranteed to match schema.sql.
+
+ACTIVE_STRIPE_STATUSES = ('active', 'trialing', 'past_due', 'unpaid', 'incomplete')
+
+
+def _shared_channel_yt_ids(db, user_id):
+    """youtube_channel_ids of channels this user can see AND someone else can."""
+    rows = db.execute(
+        "SELECT DISTINCT c.youtube_channel_id FROM channels c "
+        "JOIN user_channels mine ON mine.channel_id = c.id AND mine.user_id = ? "
+        "JOIN user_channels other ON other.channel_id = c.id AND other.user_id <> ?",
+        (user_id, user_id)
+    ).fetchall()
+    return {r['youtube_channel_id'] for r in rows}
+
+
+def _deletable_session_ids(db, user_id):
+    """Sessions owned by the user that no other user can reach.
+
+    sessions only exists in Postgres (Phase 3.5a), hence data->>.
+    """
+    if not is_postgres():
+        return []
+    shared = _shared_channel_yt_ids(db, user_id)
+    rows = db.execute(
+        "SELECT session_id, data->>'channel_youtube_id' AS yt FROM sessions "
+        "WHERE data->>'owner_user_id' = ?",
+        (str(user_id),)
+    ).fetchall()
+    return [r['session_id'] for r in rows if not r['yt'] or r['yt'] not in shared]
+
+
+def user_delete_plan(user_id, acting_admin_id):
+    """What deleting this user would do, and anything that blocks it.
+
+    Read-only. The admin page shows this in the "are you sure?" dialog and
+    delete_user() re-runs it, so the blockers are enforced server-side too.
+    """
+    db = get_db()
+    u = get_user_by_id(user_id)
+    if not u:
+        return None
+    blockers = []
+    if u['id'] == acting_admin_id:
+        blockers.append("You can't delete your own account.")
+    if u.get('role') == 'admin':
+        blockers.append('This user is an admin. Demote them first.')
+    if u.get('stripe_subscription_id') and (u.get('subscription_status') or '') in ACTIVE_STRIPE_STATUSES:
+        # Deleting the row would leave Stripe billing a customer we can no
+        # longer match to an account.
+        blockers.append('They have a live Stripe subscription (%s). Cancel it in Stripe first.'
+                        % u.get('subscription_status'))
+    owned = db.execute(
+        "SELECT id, title FROM channels WHERE owner_user_id = ? "
+        "UNION SELECT c.id, c.title FROM channels c JOIN user_channels uc "
+        "ON uc.channel_id = c.id WHERE uc.user_id = ? AND uc.role = 'owner'",
+        (user_id, user_id)
+    ).fetchall()
+    if owned:
+        blockers.append('They own channel(s): %s. Disconnect and delete those on the Channels tab first.'
+                        % ', '.join(r['title'] for r in owned))
+    active_jobs = db.execute(
+        "SELECT COUNT(*) FROM publish_jobs WHERE user_id = ? AND status IN ('pending','running')",
+        (user_id,)
+    ).fetchone()[0]
+    if active_jobs:
+        blockers.append('%d publish job(s) are still running. Wait for them to finish.' % active_jobs)
+
+    config_ids = [r['id'] for r in db.execute(
+        "SELECT id FROM audio_sync_configs WHERE user_id = ?", (user_id,)).fetchall()]
+    session_ids = _deletable_session_ids(db, user_id)
+    member_of = db.execute(
+        "SELECT COUNT(*) FROM user_channels WHERE user_id = ?", (user_id,)).fetchone()[0]
+    return {
+        'user': {'id': u['id'], 'email': u['email'], 'name': u.get('name')},
+        'blockers': blockers,
+        'config_ids': config_ids,
+        'session_ids': session_ids,
+        'counts': {
+            'podcast_syncs': len(config_ids),
+            'sessions': len(session_ids),
+            'channel_memberships': member_of,
+        },
+    }
+
+
+def delete_user(user_id, acting_admin_id):
+    """Delete a user and everything only they own, in one transaction.
+
+    Returns the plan dict. Raises ValueError with the blockers if any.
+    """
+    plan = user_delete_plan(user_id, acting_admin_id)
+    if plan is None:
+        raise LookupError('user not found')
+    if plan['blockers']:
+        raise ValueError(' '.join(plan['blockers']))
+    db = get_db()
+    try:
+        for cid in plan['config_ids']:
+            db.execute("DELETE FROM audio_synced_episodes WHERE config_id = ?", (cid,))
+            db.execute("DELETE FROM audio_sync_runs WHERE config_id = ?", (cid,))
+        db.execute("DELETE FROM audio_sync_configs WHERE user_id = ?", (user_id,))
+        for sid in plan['session_ids']:
+            db.execute("DELETE FROM publish_jobs WHERE session_id = ?", (sid,))
+            db.execute("DELETE FROM sessions WHERE session_id = ?", (sid,))
+        # Finished jobs on sessions we keep (shared channels) are history;
+        # only the user link goes. __PUBLISH_JOBS_USER__
+        db.execute("DELETE FROM publish_jobs WHERE user_id = ?", (user_id,))
+        db.execute("DELETE FROM usage_monthly WHERE user_id = ?", (user_id,))
+        # usage_events is kept: it is real money spent, and the margin
+        # report's all-time totals should not shrink. __USAGE_EVENTS__
+        db.execute("UPDATE thumbnails_library SET created_by_user_id = NULL WHERE created_by_user_id = ?", (user_id,))
+        db.execute("UPDATE ads SET created_by_user_id = NULL WHERE created_by_user_id = ?", (user_id,))
+        db.execute("DELETE FROM user_channels WHERE user_id = ?", (user_id,))
+        db.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return plan
+
+
 # --- Channel helpers ---
 
 def get_channel_by_youtube_id(youtube_channel_id):
