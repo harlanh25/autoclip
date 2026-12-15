@@ -106,6 +106,7 @@
         <div class="badges">
           {% if c.is_active %}<span class="badge badge-active">Active</span>{% else %}<span class="badge badge-inactive">Inactive</span>{% endif %}
           {% if c.has_platform_ads %}<span class="badge badge-warn">Ads → Drafts</span>{% endif %}
+          {% if c.audio_ad_position %}<span class="badge badge-active">Audio Ad: {{ c.audio_ad_position }}-roll</span>{% endif %}
           {% if not c.source_playlist_id %}<span class="badge badge-warn">No Playlist Set</span>{% endif %}
         </div>
       </div>
@@ -228,6 +229,18 @@
         <div class="help-text">A label shown on the config card. Optional.</div>
       </div>
     </div>
+    <!-- Audio-only ad: the channel's "Audio Ad" from the Ad Library, stitched
+         into the podcast file only. Use a separate playlist + sync for the
+         episodes that should carry it. -->
+    <div class="form-group">
+      <label>Audio Ad</label>
+      <select id="f-audio-ad">
+        <option value="">Off</option>
+        <option value="pre">Pre-roll (start of episode)</option>
+        <option value="post">Post-roll (end of episode)</option>
+      </select>
+      <div class="help-text">Uses the ad marked "Audio Ad" in the Ad Library for this channel. Podcast only, never added to YouTube.</div>
+    </div>
     <!-- Platform ads toggle (only relevant for hosts with an ad program) -->
     <div class="checkbox-group" id="ads-group" style="display:none;">
       <input type="checkbox" id="f-ads">
@@ -299,6 +312,7 @@ function openCreateModal() {
   document.getElementById('f-bz-name').value = '';
   // ads
   document.getElementById('f-ads').checked = false;
+  document.getElementById('f-audio-ad').value = '';
   onPlatformChange();
   document.getElementById('modal').classList.add('open');
 }
@@ -349,6 +363,7 @@ function openEditModal(cfg) {
     document.getElementById('f-sp-name').value = cfg.destination_show_name || '';
   }
   document.getElementById('f-ads').checked = !!cfg.has_platform_ads;
+  document.getElementById('f-audio-ad').value = cfg.audio_ad_position || '';
   onPlatformChange();
   document.getElementById('modal').classList.add('open');
 }
@@ -416,6 +431,7 @@ async function saveConfig() {
     channel_id: parseInt(document.getElementById('f-channel').value) || null,
     source_playlist_id: document.getElementById('f-playlist').value.trim(),
     destination_type: platform,
+    audio_ad_position: document.getElementById('f-audio-ad').value || null,
   };
   if (platform === 'transistor') {
     const showSel = document.getElementById('f-show');

@@ -239,30 +239,34 @@ def download_audio(video_id: str, out_path: str) -> str:
 # stitched into the MP3 we upload, so it reaches the podcast feed and never
 # the YouTube video. Which episodes get an ad is decided by playlist: a
 # customer who wants ads on some episodes creates a second sync config with
-# its own playlist and sets the ad ids on that config only. Keeping a video
+# its own playlist and turns the audio ad on for that config only. Keeping a video
 # out of both playlists is the customer's job - dedup is per config_id, so a
 # video in both would publish twice to the same show (accepted 2026-12-15).
 #
-# The ad files come from the per-channel Ad Library (`ads` table, GCS keys
-# under ads/<yt_channel_id>/). That library has no audio/video split yet;
-# podcast ads should be left at role "None" there so the clip compositor
-# does not pick them up as a YouTube intro/outro.
+# Which ad: the one marked "Audio Ad" in the channel's Ad Library
+# (channel_ad_config.audio_ad_id). Where it goes: audio_sync_configs.
+# audio_ad_position, 'pre' or 'post'; NULL = no ad, which is every config
+# that existed before this change.
 
-def _fetch_ad(conn, ad_id, channel_id, dest_path):
-    """Download one Ad Library file to dest_path.
+def _fetch_channel_audio_ad(conn, channel_id, dest_path):
+    """Download the channel's Audio Ad to dest_path.
 
-    The channel_id check stops a config from pointing at another
-    customer's ad by id. A missing ad raises rather than publishing the
-    episode without it: a config that asks for an ad should never go out
-    ad-free by accident, and a failure retries next sync like any other.
+    Raises when the channel has none rather than publishing without it: a
+    config that asks for an ad should never go out ad-free by accident (for
+    example after someone clicks None in the Ad Library), and a failure
+    retries next sync like any other. The join on channel_id keeps a stale
+    id from pulling another customer's ad.
     """
     row = conn.execute(
-        "SELECT gcs_key FROM ads WHERE id=? AND channel_id=?",
-        (ad_id, channel_id),
+        "SELECT a.gcs_key FROM channel_ad_config c "
+        "JOIN ads a ON a.id = c.audio_ad_id AND a.channel_id = c.channel_id "
+        "WHERE c.channel_id=?",
+        (channel_id,),
     ).fetchone()
     if not row:
         raise RuntimeError(
-            f"audio ad {ad_id} not found in channel {channel_id}'s ad library")
+            f"audio ad is on for this sync but channel {channel_id} has no "
+            f"ad marked 'Audio Ad' in the Ad Library")
     # Imported here so configs without ads never need the GCS client.
     import gcs_helper
     gcs_helper.download_file(row["gcs_key"], dest_path)
@@ -741,17 +745,16 @@ def process_config(conn, config: dict) -> int:
                     # Audio-only ads (see insert_audio_ads). Runs after the
                     # length check so that check still measures the raw
                     # YouTube download, not download + ads.
-                    _pre_id = config.get("audio_preroll_ad_id")
-                    _post_id = config.get("audio_postroll_ad_id")
-                    if _pre_id or _post_id:
-                        _ch = config.get("channel_id")
-                        _pre = _fetch_ad(conn, _pre_id, _ch, os.path.join(tmpdir, "ad_pre")) if _pre_id else None
-                        _post = _fetch_ad(conn, _post_id, _ch, os.path.join(tmpdir, "ad_post")) if _post_id else None
+                    _pos = config.get("audio_ad_position")
+                    if _pos in ("pre", "post"):
+                        _ad = _fetch_channel_audio_ad(
+                            conn, config.get("channel_id"), os.path.join(tmpdir, "audio_ad"))
                         _with_ads = os.path.join(tmpdir, f"{video_id}_ads.mp3")
-                        insert_audio_ads(mp3_path, _with_ads, preroll=_pre, postroll=_post)
-                        log.info(f"[cfg={config_id}]   {video_id}: ads inserted "
-                                 f"(pre={_pre_id} post={_post_id}, "
-                                 f"{_probe_duration(_with_ads)/60:.1f} min)")
+                        insert_audio_ads(mp3_path, _with_ads,
+                                         preroll=_ad if _pos == "pre" else None,
+                                         postroll=_ad if _pos == "post" else None)
+                        log.info(f"[cfg={config_id}]   {video_id}: audio ad inserted "
+                                 f"({_pos}-roll, {_probe_duration(_with_ads)/60:.1f} min)")
                         mp3_path = _with_ads
 
                     # has_platform_ads: some destinations (Buzzsprout,

@@ -144,6 +144,8 @@
     <span style="color:var(--muted, #888);font-size:.75rem;text-transform:uppercase;letter-spacing:.05em;">Current bookends:</span>
     <span><strong style="color:var(--muted, #888);">Intro:</strong> <span id="intro-name">—</span></span>
     <span><strong style="color:var(--muted, #888);">Outro:</strong> <span id="outro-name">—</span></span>
+    <span><strong style="color:var(--muted, #888);">Mid Roll:</strong> <span id="mid-name">—</span></span>
+    <span><strong style="color:var(--muted, #888);">Audio Ad:</strong> <span id="audio-name">—</span></span>
   </div>
 
   <audio id="player" controls style="display:none;width:100%;margin-bottom:1rem;"></audio>
@@ -174,6 +176,8 @@
   const CONTAINER = document.getElementById('ads-container');
   const INTRO_NAME = document.getElementById('intro-name');
   const OUTRO_NAME = document.getElementById('outro-name');
+  const MID_NAME = document.getElementById('mid-name');
+  const AUDIO_NAME = document.getElementById('audio-name');
   const PLAYER = document.getElementById('player');
   const UPLOAD_PANEL = document.getElementById('upload-panel');
   const UPLOAD_STATUS = document.getElementById('upload-status');
@@ -215,6 +219,12 @@
     OUTRO_NAME.textContent = outro ? outro.display_name : '— none set —';
     INTRO_NAME.style.color = intro ? 'var(--fg, #eee)' : 'var(--muted, #666)';
     OUTRO_NAME.style.color = outro ? 'var(--fg, #eee)' : 'var(--muted, #666)';
+    const mid = ads.find(a => a.id === data.mid_ad_id);
+    const audio = ads.find(a => a.id === data.audio_ad_id);
+    MID_NAME.textContent = mid ? mid.display_name : '— none set —';
+    AUDIO_NAME.textContent = audio ? audio.display_name : '— none set —';
+    MID_NAME.style.color = mid ? 'var(--fg, #eee)' : 'var(--muted, #666)';
+    AUDIO_NAME.style.color = audio ? 'var(--fg, #eee)' : 'var(--muted, #666)';
 
     if (!ads.length) {
       CONTAINER.innerHTML = '<div style="text-align:center;color:var(--muted, #888);padding:3rem 2rem;">No ads for this channel yet. Upload one above.</div>';
@@ -231,6 +241,8 @@
           <td>
             <button class="role-btn ${a.role==='intro'?'active':''}" onclick="window.__setRole(${a.id}, 'intro')">Intro</button>
             <button class="role-btn ${a.role==='outro'?'active':''}" onclick="window.__setRole(${a.id}, 'outro')">Outro</button>
+            <button class="role-btn ${a.role==='mid'?'active':''}" onclick="window.__setRole(${a.id}, 'mid')">Mid Roll</button>
+            <button class="role-btn ${a.role==='audio'?'active':''}" onclick="window.__setRole(${a.id}, 'audio')" title="Podcast feed only, never YouTube">Audio Ad</button>
             <button class="role-btn ${a.role==='none'?'active':''}" onclick="window.__setRole(${a.id}, 'none')">None</button>
           </td>
           <td class="desc-cell">
