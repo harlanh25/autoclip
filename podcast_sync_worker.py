@@ -243,32 +243,55 @@ def download_audio(video_id: str, out_path: str) -> str:
 # out of both playlists is the customer's job - dedup is per config_id, so a
 # video in both would publish twice to the same show (accepted 2026-12-15).
 #
-# Which ad: the one marked "Audio Ad" in the channel's Ad Library
-# (channel_ad_config.audio_ad_id). Where it goes: audio_sync_configs.
-# audio_ad_position - 'pre', 'post', 'mid' (pause nearest the middle) or
-# 'describe' (customer's words in audio_ad_instruction, located via a
-# Whisper transcript + Claude); NULL = no ad, which is every config that
-# existed before this change.
+# Ads are configured per sync as up to MAX_AUDIO_AD_SLOTS "slots" in
+# audio_sync_configs.audio_ad_slots (JSON list). Each slot is
+#   {"ad_id": <ads.id>, "position": "pre"|"post"|"mid"|"describe",
+#    "playlist_id": <YouTube playlist id or "">, "instruction": <text>}
+# A slot's playlist videos publish with that slot's ad; a slot with an empty
+# playlist_id applies to the main playlist. Main-playlist videos with no such
+# slot publish with no ad. Changed on 2026-12-15 from one ad per sync (the
+# first rollout, never used in prod) after Harlan asked for an ad playlist
+# inside the same sync and up to 3 different ads. 'mid' = pause nearest the
+# middle; 'describe' = the customer's words located via a Whisper transcript
+# + Claude.
+MAX_AUDIO_AD_SLOTS = 3
+AUDIO_AD_POSITIONS = ("pre", "post", "mid", "describe")
 
-def _fetch_channel_audio_ad(conn, channel_id, dest_path):
-    """Download the channel's Audio Ad to dest_path.
 
-    Raises when the channel has none rather than publishing without it: a
-    config that asks for an ad should never go out ad-free by accident (for
-    example after someone clicks None in the Ad Library), and a failure
-    retries next sync like any other. The join on channel_id keeps a stale
-    id from pulling another customer's ad.
+def audio_ad_slots(config):
+    """The config's valid ad slots, at most MAX_AUDIO_AD_SLOTS, in order."""
+    import json as _json
+    raw = config.get("audio_ad_slots")
+    if not raw:
+        return []
+    try:
+        slots = _json.loads(raw) if isinstance(raw, str) else list(raw)
+    except Exception:
+        log.warning("cfg=%s: unreadable audio_ad_slots, ignoring", config.get("id"))
+        return []
+    out = []
+    for sl in slots[:MAX_AUDIO_AD_SLOTS]:
+        if isinstance(sl, dict) and sl.get("ad_id") and sl.get("position") in AUDIO_AD_POSITIONS:
+            out.append(sl)
+    return out
+
+
+def _fetch_ad(conn, ad_id, channel_id, dest_path):
+    """Download one Ad Library file to dest_path.
+
+    The channel_id match stops a slot from pulling another customer's ad by
+    id. A missing ad (deleted from the library) raises rather than
+    publishing without it: a sync that asks for an ad should never go out
+    ad-free by accident, and a failure retries next sync like any other.
     """
     row = conn.execute(
-        "SELECT a.gcs_key FROM channel_ad_config c "
-        "JOIN ads a ON a.id = c.audio_ad_id AND a.channel_id = c.channel_id "
-        "WHERE c.channel_id=?",
-        (channel_id,),
+        "SELECT gcs_key FROM ads WHERE id=? AND channel_id=?",
+        (int(ad_id), channel_id),
     ).fetchone()
     if not row:
         raise RuntimeError(
-            f"audio ad is on for this sync but channel {channel_id} has no "
-            f"ad marked 'Audio Ad' in the Ad Library")
+            f"audio ad {ad_id} is set on this sync but is not in channel "
+            f"{channel_id}'s Ad Library")
     # Imported here so configs without ads never need the GCS client.
     import gcs_helper
     gcs_helper.download_file(row["gcs_key"], dest_path)
@@ -900,6 +923,37 @@ def process_config(conn, config: dict) -> int:
         videos = fetch_playlist_videos(config["source_playlist_id"])
         log.info(f"[cfg={config_id}] Found {len(videos)} videos in playlist")
 
+        # Ad playlists (see audio_ad_slots). All of them feed this one config,
+        # so the already-synced check below means a video in several
+        # playlists still publishes exactly once: with the first matching
+        # slot's ad, ad playlists ahead of the main playlist. A video already
+        # published without an ad is not re-published if it's added to an ad
+        # playlist later.
+        _slots = audio_ad_slots(config)
+        slot_for_video = {}
+        main_slot = next((sl for sl in _slots if not (sl.get("playlist_id") or "").strip()), None)
+        _seen = {v["videoId"] for v in videos}
+        for sl in _slots:
+            _pl = (sl.get("playlist_id") or "").strip()
+            if not _pl:
+                continue
+            if _pl == config["source_playlist_id"]:
+                # Same as the main playlist: treat as the main-playlist slot.
+                main_slot = main_slot or sl
+                continue
+            _adv = fetch_playlist_videos(_pl)
+            log.info(f"[cfg={config_id}] Found {len(_adv)} videos in ad playlist {_pl}")
+            for v in _adv:
+                if v.get("videoId") and v["videoId"] not in slot_for_video:
+                    slot_for_video[v["videoId"]] = sl
+                if v.get("videoId") and v["videoId"] not in _seen:
+                    videos.append(v)
+                    _seen.add(v["videoId"])
+        if slot_for_video:
+            # Keep newest-first across all lists: the demo cap below keeps
+            # the head of the list, and the loop reverses it to run oldest-first.
+            videos.sort(key=lambda v: v.get("publishedAt") or "", reverse=True)
+
         # Filter to those not yet synced for this config
         already = {
             r["youtube_video_id"]
@@ -992,14 +1046,15 @@ def process_config(conn, config: dict) -> int:
                     # Audio-only ads (see insert_audio_ads). Runs after the
                     # length check so that check still measures the raw
                     # YouTube download, not download + ads.
-                    _pos = config.get("audio_ad_position")
-                    if _pos in ("pre", "post", "mid", "describe"):
-                        _ad = _fetch_channel_audio_ad(
-                            conn, config.get("channel_id"), os.path.join(tmpdir, "audio_ad"))
+                    _slot = slot_for_video.get(video_id) or main_slot
+                    _pos = _slot.get("position") if _slot else None
+                    if _pos in AUDIO_AD_POSITIONS:
+                        _ad = _fetch_ad(conn, _slot["ad_id"], config.get("channel_id"),
+                                        os.path.join(tmpdir, "audio_ad"))
                         _with_ads = os.path.join(tmpdir, f"{video_id}_ads.mp3")
                         _mid_at = None
                         if _pos == "describe":
-                            _instr = (config.get("audio_ad_instruction") or "").strip()
+                            _instr = (_slot.get("instruction") or "").strip()
                             _target = None
                             if _instr:
                                 _segs = transcribe_for_placement(mp3_path, tmpdir)
@@ -1032,7 +1087,7 @@ def process_config(conn, config: dict) -> int:
                                          postroll=_ad if _pos == "post" else None,
                                          midroll=_ad if _mid_at is not None else None,
                                          mid_at=_mid_at)
-                        log.info(f"[cfg={config_id}]   {video_id}: audio ad inserted "
+                        log.info(f"[cfg={config_id}]   {video_id}: audio ad {_slot['ad_id']} inserted "
                                  f"({_pos}"
                                  + (f" at {_mid_at/60:.2f} min" if _mid_at is not None else "")
                                  + f", {_probe_duration(_with_ads)/60:.1f} min total)")

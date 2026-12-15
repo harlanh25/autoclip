@@ -281,6 +281,59 @@ if ANTHROPIC_API_KEY:
         print(f'Anthropic client init failed, falling back to OpenAI: {_ae}')
         anthropic_client = None
 
+# Audio-only ads (2026-12-15). A sync holds up to MAX_AUDIO_AD_SLOTS slots in
+# audio_sync_configs.audio_ad_slots (JSON); podcast_sync_worker.py reads them.
+# Each slot: its own ad playlist, its own Audio Ad and its own placement.
+MAX_AUDIO_AD_SLOTS = 3
+MAX_AUDIO_ADS_PER_CHANNEL = 3
+AUDIO_AD_POSITIONS = ('pre', 'post', 'mid', 'describe')
+
+
+def _clean_audio_ad_slots(db, raw, channel_id, main_playlist_id):
+    """Validate the form's slots. Returns (json_text_or_None, error_or_None).
+
+    Every ad must be in this channel's library and marked Audio Ad, so a
+    slot can't reach another customer's ad by id. At most one slot may use
+    the main playlist (empty playlist_id), and no two slots share a playlist,
+    since a video can only carry one slot's ad.
+    """
+    import json as _json
+    if raw in (None, '', []):
+        return None, None
+    if not isinstance(raw, list):
+        return None, 'audio_ad_slots must be a list'
+    if len(raw) > MAX_AUDIO_AD_SLOTS:
+        return None, f'at most {MAX_AUDIO_AD_SLOTS} audio ads per sync'
+    out, seen_pl = [], set()
+    for i, sl in enumerate(raw, 1):
+        if not isinstance(sl, dict):
+            return None, f'audio ad {i}: invalid'
+        pos = sl.get('position')
+        if pos not in AUDIO_AD_POSITIONS:
+            return None, f'audio ad {i}: choose a placement'
+        try:
+            ad_id = int(sl.get('ad_id'))
+        except (TypeError, ValueError):
+            return None, f'audio ad {i}: choose an ad'
+        ok = db.execute("SELECT 1 FROM ads WHERE id=? AND channel_id=? AND is_audio_ad=1",
+                        (ad_id, channel_id)).fetchone()
+        if not ok:
+            return None, f'audio ad {i}: that ad is not marked Audio Ad in this channel\'s Ad Library'
+        pl = (sl.get('playlist_id') or '').strip()
+        if pl == (main_playlist_id or ''):
+            pl = ''
+        if pl in seen_pl:
+            return None, (f'audio ad {i}: another audio ad already uses '
+                          + ('the main playlist' if not pl else 'that playlist'))
+        seen_pl.add(pl)
+        instr = (sl.get('instruction') or '').strip()[:500]   # goes into a prompt per episode
+        if pos == 'describe' and not instr:
+            return None, f'audio ad {i}: describe where the ad should go'
+        out.append({'ad_id': ad_id, 'position': pos, 'playlist_id': pl,
+                    'instruction': instr if pos == 'describe' else ''})
+    return (_json.dumps(out) if out else None), None
+
+
 # Title style guide for AI generation
 TITLE_STYLE_GUIDE = """
 Generate YouTube titles for a college football podcast channel. Follow these rules exactly:
@@ -3398,6 +3451,11 @@ def audio_page():
             (user['id'],)
         ).fetchall()
     configs = [dict(c) for c in configs]
+    for c in configs:   # for the "Audio Ads: N" badge
+        try:
+            c['audio_ad_count'] = len(json.loads(c.get('audio_ad_slots') or '[]'))
+        except Exception:
+            c['audio_ad_count'] = 0
     channels = autoclip_db.list_channels_for_user(user['id']) if user['role'] != 'admin' else autoclip_db.list_all_channels()
     return render_template('audio.html', current_user=user, configs=configs, channels=channels)
 
@@ -3440,11 +3498,13 @@ def create_audio_config():
         new_id = db.insert_returning_id(_sql, _params)
     else:
         new_id = db.execute(_sql, _params).lastrowid
-    # Set separately so the INSERT above stays as it was. NULL = no audio ad.
-    _pos = data.get('audio_ad_position') or None
-    if _pos in ('pre', 'post', 'mid', 'describe'):
-        db.execute("UPDATE audio_sync_configs SET audio_ad_position=?, audio_ad_instruction=? "
-                   "WHERE id=?", (_pos, (data.get('audio_ad_instruction') or '').strip()[:500] or None, new_id))
+    # Set separately so the INSERT above stays as it was. NULL = no audio ads.
+    _slots, _err = _clean_audio_ad_slots(db, data.get('audio_ad_slots'), ch['id'], playlist_id)
+    if _err:
+        db.rollback()
+        return jsonify({'error': _err}), 400
+    if _slots:
+        db.execute("UPDATE audio_sync_configs SET audio_ad_slots=? WHERE id=?", (_slots, new_id))
     db.commit()
     return jsonify({'id': new_id, 'status': 'created'})
 
@@ -3475,16 +3535,14 @@ def update_audio_config(config_id):
     if 'has_platform_ads' in data:
         fields.append("has_platform_ads=?")
         values.append(1 if data['has_platform_ads'] else 0)
-    if 'audio_ad_position' in data:
-        _pos = data['audio_ad_position'] or None
-        if _pos not in (None, 'pre', 'post', 'mid', 'describe'):
-            return jsonify({'error': "audio_ad_position must be 'pre', 'post', 'mid', 'describe' or empty"}), 400
-        fields.append("audio_ad_position=?")
-        values.append(_pos)
-    if 'audio_ad_instruction' in data:
-        # Capped: it goes into a prompt on every episode of this sync.
-        fields.append("audio_ad_instruction=?")
-        values.append((data['audio_ad_instruction'] or '').strip()[:500] or None)
+    if 'audio_ad_slots' in data:
+        _slots, _err = _clean_audio_ad_slots(
+            db, data['audio_ad_slots'], row['channel_id'],
+            data.get('source_playlist_id') or row['source_playlist_id'])
+        if _err:
+            return jsonify({'error': _err}), 400
+        fields.append("audio_ad_slots=?")
+        values.append(_slots)
     if not fields:
         return jsonify({'error': 'nothing to update'}), 400
     fields.append("updated_at=CURRENT_TIMESTAMP")
@@ -4627,7 +4685,8 @@ def ads_library_list():
     channel_id = request.args.get('channel_id')
     if not channel_id:
         return jsonify({'ads': [], 'intro_ad_id': None, 'outro_ad_id': None,
-                        'mid_ad_id': None, 'audio_ad_id': None})
+                        'mid_ad_id': None, 'audio_ad_ids': [],
+                        'max_audio_ads': MAX_AUDIO_ADS_PER_CHANNEL})
     try:
         channel_id = int(channel_id)
     except (TypeError, ValueError):
@@ -4646,14 +4705,13 @@ def ads_library_list():
     ).fetchall()
 
     cfg = db.execute(
-        "SELECT intro_ad_id, outro_ad_id, mid_ad_id, audio_ad_id "
+        "SELECT intro_ad_id, outro_ad_id, mid_ad_id "
         "FROM channel_ad_config WHERE channel_id=?",
         (channel_id,)
     ).fetchone()
     intro_id = cfg['intro_ad_id'] if cfg else None
     outro_id = cfg['outro_ad_id'] if cfg else None
     mid_id = cfg['mid_ad_id'] if cfg else None
-    audio_id = cfg['audio_ad_id'] if cfg else None
 
     result = []
     for r in rows:
@@ -4669,8 +4727,6 @@ def ads_library_list():
             d['role'] = 'outro'
         elif d['id'] == mid_id:
             d['role'] = 'mid'
-        elif d['id'] == audio_id:
-            d['role'] = 'audio'
         else:
             d['role'] = 'none'
         result.append(d)
@@ -4680,7 +4736,10 @@ def ads_library_list():
         'intro_ad_id': intro_id,
         'outro_ad_id': outro_id,
         'mid_ad_id': mid_id,
-        'audio_ad_id': audio_id,
+        # Audio Ad is a per-ad flag (up to MAX_AUDIO_ADS_PER_CHANNEL), not a
+        # single channel role, so it travels on each ad as is_audio_ad.
+        'audio_ad_ids': [d['id'] for d in result if d.get('is_audio_ad')],
+        'max_audio_ads': MAX_AUDIO_ADS_PER_CHANNEL,
     })
 
 
@@ -4938,6 +4997,19 @@ def ads_library_delete(ad_id):
     if user['role'] != 'admin':
         if not autoclip_db.user_has_channel_access(user['id'], row['channel_id']):
             return jsonify({'error': 'forbidden'}), 403
+    # A sync whose audio ad slot points at a deleted ad fails every episode
+    # (by design, so it never publishes ad-free by accident), so refuse the
+    # delete while a sync still uses it and say which one.
+    import json as _json
+    for c in db.execute("SELECT name, audio_ad_slots FROM audio_sync_configs "
+                        "WHERE channel_id=? AND audio_ad_slots IS NOT NULL",
+                        (row['channel_id'],)).fetchall():
+        try:
+            if any(int(s.get('ad_id') or 0) == ad_id for s in _json.loads(c['audio_ad_slots'])):
+                return jsonify({'error': f'This ad is used by the audio sync "{c["name"]}". '
+                                         'Remove it there first.'}), 400
+        except Exception:
+            continue
     try:
         gcs_storage.delete_from_gcs(row['gcs_key'])
     except Exception as e:
@@ -5117,10 +5189,11 @@ def ads_library_set_role(ad_id):
 
     Body: {"role": "intro" | "outro" | "mid" | "audio" | "none"}
 
-    'mid' and 'audio' added 2026-12-15. 'audio' is the podcast-only ad that
-    podcast_sync_worker.py stitches into episodes for syncs with
-    audio_ad_position set; it never reaches YouTube. Each role holds one ad
-    per channel, like intro/outro.
+    'mid' and 'audio' added 2026-12-15. 'mid' holds one ad per channel like
+    intro/outro. 'audio' marks a podcast-only ad (ads.is_audio_ad) that a
+    sync's audio ad slots can use; up to MAX_AUDIO_ADS_PER_CHANNEL per
+    channel, and it can sit alongside intro/outro/mid. 'none' clears every
+    role, Audio Ad included.
     """
     user = autoclip_auth.get_current_user()
     payload = request.get_json(silent=True) or {}
@@ -5157,20 +5230,24 @@ def ads_library_set_role(ad_id):
             "WHERE channel_id=?", (ad_id, ch_id)
         )
     elif role == 'audio':
-        db.execute(
-            "UPDATE channel_ad_config SET audio_ad_id=?, updated_at=CURRENT_TIMESTAMP "
-            "WHERE channel_id=?", (ad_id, ch_id)
-        )
+        if not row['is_audio_ad']:
+            n = db.execute("SELECT COUNT(*) FROM ads WHERE channel_id=? AND is_audio_ad=1",
+                           (ch_id,)).fetchone()[0]
+            if n >= MAX_AUDIO_ADS_PER_CHANNEL:
+                db.rollback()
+                return jsonify({'error': f'A channel can have at most {MAX_AUDIO_ADS_PER_CHANNEL} '
+                                         'Audio Ads. Set one back to None first.'}), 400
+        db.execute("UPDATE ads SET is_audio_ad=1 WHERE id=?", (ad_id,))
     else:  # 'none' — clear whichever role this ad currently holds
         db.execute(
             "UPDATE channel_ad_config "
             "SET intro_ad_id = CASE WHEN intro_ad_id=? THEN NULL ELSE intro_ad_id END, "
             "    outro_ad_id = CASE WHEN outro_ad_id=? THEN NULL ELSE outro_ad_id END, "
             "    mid_ad_id = CASE WHEN mid_ad_id=? THEN NULL ELSE mid_ad_id END, "
-            "    audio_ad_id = CASE WHEN audio_ad_id=? THEN NULL ELSE audio_ad_id END, "
             "    updated_at = CURRENT_TIMESTAMP "
-            "WHERE channel_id=?", (ad_id, ad_id, ad_id, ad_id, ch_id)
+            "WHERE channel_id=?", (ad_id, ad_id, ad_id, ch_id)
         )
+        db.execute("UPDATE ads SET is_audio_ad=0 WHERE id=?", (ad_id,))
     db.commit()
     return jsonify({'status': 'ok', 'role': role, 'channel_id': ch_id, 'ad_id': ad_id})
 

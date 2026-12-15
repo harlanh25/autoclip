@@ -26,3 +26,19 @@ ALTER TABLE channel_ad_config ADD COLUMN IF NOT EXISTS audio_ad_id INTEGER;
 ALTER TABLE audio_sync_configs ADD COLUMN IF NOT EXISTS audio_ad_position TEXT
     CHECK (audio_ad_position IN ('pre', 'post', 'mid', 'describe'));
 ALTER TABLE audio_sync_configs ADD COLUMN IF NOT EXISTS audio_ad_instruction TEXT;
+
+-- ---------------------------------------------------------------------------
+-- Second rollout, 2026-12-15: up to 3 audio ads per sync, each with its own
+-- ad playlist (Harlan's ask, replacing "one ad per sync + a second sync for
+-- the ad episodes"). Run as postgres like the block above.
+--
+-- ads.is_audio_ad: up to 3 ads per channel can be Audio Ads (enforced in
+-- app.py). Replaces channel_ad_config.audio_ad_id, which only held one.
+ALTER TABLE ads ADD COLUMN IF NOT EXISTS is_audio_ad INTEGER NOT NULL DEFAULT 0;
+-- audio_sync_configs.audio_ad_slots: JSON list of up to 3
+-- {ad_id, position, playlist_id, instruction}; NULL = no ads. Replaces
+-- audio_ad_position / audio_ad_instruction (never set in prod; left in
+-- place, unused, because dropping columns isn't worth a second postgres
+-- session). JSON in a TEXT column rather than a slots table because
+-- autoclip_app can't create tables and this keeps it to one ALTER.
+ALTER TABLE audio_sync_configs ADD COLUMN IF NOT EXISTS audio_ad_slots TEXT;
