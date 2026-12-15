@@ -3526,11 +3526,22 @@ def list_audio_episodes(config_id):
 
 @app.route('/api/audio/configs/<int:config_id>/sync_now', methods=['POST'])
 def sync_audio_config_now(config_id):
-    """Trigger a one-off sync for a single config in the background.
+    """Queue a one-off sync for a single config.
 
-    Shells out to podcast_sync_worker.py --config-id N through bash so it
-    sources the same env file the cron uses. Refuses if a run is already
-    in progress for this config (guards against cron overlap / double-click).
+    This used to Popen podcast_sync_worker.py with VM paths. After the Sep 3
+    2026 Cloud Run cutover those paths didn't exist in the container, the
+    subprocess died instantly, output went to DEVNULL, and only Popen() was
+    checked, so the button reported success and did nothing until Dec 2026.
+    The sync can't run here anyway: the proxy, yt-dlp and Deno live on the VM.
+    So this only inserts an audio_sync_runs row with status='requested', and
+    autoclip-sync-now.timer on the VM picks it up within a minute
+    (podcast_sync_worker.py --pending-requests).
+
+    Why a runs row and not a new column: the first version added
+    audio_sync_configs.sync_requested_at, but the app's DB user (autoclip_app)
+    doesn't own the tables (postgres does), so the ALTER was refused in prod on
+    Dec 15 2026. Inserting rows needs no schema change, and nothing else reads
+    audio_sync_runs except the 'running' check below.
     """
     user = autoclip_auth.get_current_user()
     ok, resp = _audio_gate(user)
@@ -3550,20 +3561,31 @@ def sync_audio_config_now(config_id):
     ).fetchone()
     if running:
         return jsonify({'error': 'A sync is already running for this config. Try again in a few minutes.'}), 409
-    worker = str(BASE_DIR / 'podcast_sync_worker.py')
-    env_file = '/etc/autoclip/podcast_sync.env'
-    cmd = (
-        f"cd {BASE_DIR} && set -a && . {env_file} && set +a && "
-        f"python3 {worker} --config-id {int(config_id)} "
-        f">> /home/harlanhgharris/podcast_sync_worker.log 2>&1"
-    )
+    if not row['is_active']:
+        return jsonify({'error': 'This sync is paused. Turn it on before syncing.'}), 409
+    already = db.execute(
+        "SELECT id FROM audio_sync_runs WHERE config_id=? AND status='requested' LIMIT 1",
+        (config_id,)
+    ).fetchone()
+    if already:
+        # Double-click or impatient re-press: one queued request is enough.
+        return jsonify({'status': 'queued'})
     try:
-        subprocess.Popen(['bash', '-lc', cmd],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True)
+        db.execute(
+            "INSERT INTO audio_sync_runs (config_id, status) VALUES (?, 'requested')",
+            (config_id,)
+        )
+        db.commit()
     except Exception as e:
-        return jsonify({'error': f'could not start sync: {str(e)[:200]}'}), 500
-    return jsonify({'status': 'started'})
+        # warning, not info: info is discarded on Cloud Run.
+        try:
+            db.rollback()  # Postgres leaves the connection unusable otherwise
+        except Exception:
+            pass
+        app.logger.warning(f"sync_now: could not queue config {config_id}: {e}")
+        return jsonify({'error': 'could not queue sync'}), 500
+    app.logger.warning(f"sync_now: queued config {config_id} for user {user['id']}")
+    return jsonify({'status': 'queued'})
 
 
 @app.route('/api/audio/transistor/shows', methods=['POST'])

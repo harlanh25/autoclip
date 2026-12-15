@@ -475,7 +475,8 @@ async function syncNow(id, btn) {
       btn.disabled = false;
       return;
     }
-    btn.textContent = 'Sync started';
+    // The sync runs on the VM, which checks for requests once a minute.
+    btn.textContent = 'Queued, starts within a minute';
     const wrap = document.getElementById('episodes-' + id);
     if (wrap && !wrap.classList.contains('open')) { loadEpisodes(id); }
     setTimeout(() => { btn.textContent = original; btn.disabled = false; }, 5000);
