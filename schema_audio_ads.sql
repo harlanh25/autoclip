@@ -20,5 +20,9 @@ ALTER TABLE channel_ad_config ADD COLUMN IF NOT EXISTS audio_ad_id INTEGER;
 -- Per sync: where the channel's Audio Ad goes. NULL = off (every existing
 -- config). The "which episodes" choice is made by giving the ad episodes
 -- their own playlist and their own sync.
+-- 'mid' = pause nearest the halfway point; 'describe' = the customer's own
+-- words in audio_ad_instruction ("right after the PrizePicks ad read"),
+-- located with a Whisper transcript + Claude.
 ALTER TABLE audio_sync_configs ADD COLUMN IF NOT EXISTS audio_ad_position TEXT
-    CHECK (audio_ad_position IN ('pre', 'post'));
+    CHECK (audio_ad_position IN ('pre', 'post', 'mid', 'describe'));
+ALTER TABLE audio_sync_configs ADD COLUMN IF NOT EXISTS audio_ad_instruction TEXT;

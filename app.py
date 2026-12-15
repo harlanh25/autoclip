@@ -3442,8 +3442,9 @@ def create_audio_config():
         new_id = db.execute(_sql, _params).lastrowid
     # Set separately so the INSERT above stays as it was. NULL = no audio ad.
     _pos = data.get('audio_ad_position') or None
-    if _pos in ('pre', 'post'):
-        db.execute("UPDATE audio_sync_configs SET audio_ad_position=? WHERE id=?", (_pos, new_id))
+    if _pos in ('pre', 'post', 'mid', 'describe'):
+        db.execute("UPDATE audio_sync_configs SET audio_ad_position=?, audio_ad_instruction=? "
+                   "WHERE id=?", (_pos, (data.get('audio_ad_instruction') or '').strip()[:500] or None, new_id))
     db.commit()
     return jsonify({'id': new_id, 'status': 'created'})
 
@@ -3476,10 +3477,14 @@ def update_audio_config(config_id):
         values.append(1 if data['has_platform_ads'] else 0)
     if 'audio_ad_position' in data:
         _pos = data['audio_ad_position'] or None
-        if _pos not in (None, 'pre', 'post'):
-            return jsonify({'error': "audio_ad_position must be 'pre', 'post' or empty"}), 400
+        if _pos not in (None, 'pre', 'post', 'mid', 'describe'):
+            return jsonify({'error': "audio_ad_position must be 'pre', 'post', 'mid', 'describe' or empty"}), 400
         fields.append("audio_ad_position=?")
         values.append(_pos)
+    if 'audio_ad_instruction' in data:
+        # Capped: it goes into a prompt on every episode of this sync.
+        fields.append("audio_ad_instruction=?")
+        values.append((data['audio_ad_instruction'] or '').strip()[:500] or None)
     if not fields:
         return jsonify({'error': 'nothing to update'}), 400
     fields.append("updated_at=CURRENT_TIMESTAMP")
