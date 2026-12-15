@@ -59,8 +59,8 @@
   .modal-subtitle { color: var(--muted); font-size: 0.9rem; margin-bottom: 1.5rem; }
   .form-group { margin-bottom: 1.25rem; }
   label { display: block; font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600; margin-bottom: 0.5rem; }
-  input[type="text"], select { width: 100%; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 0.7rem 1rem; color: var(--text); font-size: 0.9rem; font-family: inherit; }
-  input[type="text"]:focus, select:focus { outline: none; border-color: var(--accent); }
+  input[type="text"], select, textarea { width: 100%; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 0.7rem 1rem; color: var(--text); font-size: 0.9rem; font-family: inherit; }
+  input[type="text"]:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
   select:disabled { opacity: 0.6; cursor: not-allowed; }
   .help-text { color: var(--muted); font-size: 0.8rem; margin-top: 0.35rem; line-height: 1.5; }
   .modal-actions { display: flex; gap: 0.75rem; justify-content: flex-end; margin-top: 1.5rem; }
@@ -106,7 +106,7 @@
         <div class="badges">
           {% if c.is_active %}<span class="badge badge-active">Active</span>{% else %}<span class="badge badge-inactive">Inactive</span>{% endif %}
           {% if c.has_platform_ads %}<span class="badge badge-warn">Ads → Drafts</span>{% endif %}
-          {% if c.audio_ad_position %}<span class="badge badge-active">Audio Ad: {{ {'pre':'pre-roll','post':'post-roll','mid':'mid-roll','describe':'described spot'}.get(c.audio_ad_position, c.audio_ad_position) }}</span>{% endif %}
+          {% if c.audio_ad_count %}<span class="badge badge-active">Audio Ads: {{ c.audio_ad_count }}</span>{% endif %}
           {% if not c.source_playlist_id %}<span class="badge badge-warn">No Playlist Set</span>{% endif %}
         </div>
       </div>
@@ -229,22 +229,14 @@
         <div class="help-text">A label shown on the config card. Optional.</div>
       </div>
     </div>
-    <!-- Audio-only ad: the channel's "Audio Ad" from the Ad Library, stitched
-         into the podcast file only. Use a separate playlist + sync for the
-         episodes that should carry it. -->
+    <!-- Audio-only ads (podcast feed only, never YouTube). Up to 3 per sync;
+         each has its own ad, placement and playlist. Main-playlist videos get
+         no ad unless an ad is set to "Main playlist". -->
     <div class="form-group">
-      <label>Audio Ad</label>
-      <select id="f-audio-ad" onchange="onAudioAdChange()">
-        <option value="">Off</option>
-        <option value="pre">Pre-roll (start of episode)</option>
-        <option value="post">Post-roll (end of episode)</option>
-        <option value="mid">Mid-roll (choose a spot in the middle for me)</option>
-        <option value="describe">Describe where it goes</option>
-      </select>
-      <textarea id="f-audio-ad-instr" rows="2" maxlength="500" style="display:none;margin-top:.5rem;width:100%;"
-        placeholder='e.g. Right after the PrizePicks ad read'></textarea>
-      <div class="help-text" id="f-audio-ad-instr-help" style="display:none;">We transcribe each episode and place the ad at the spot you describe. If that moment isn't in an episode, the ad goes in a natural pause near the middle instead.</div>
-      <div class="help-text">Uses the ad marked "Audio Ad" in the Ad Library for this channel. Podcast only, never added to YouTube.</div>
+      <label>Audio Ads</label>
+      <div id="audio-ad-slots"></div>
+      <button type="button" class="btn-secondary" id="add-audio-ad-btn" onclick="addAudioAdSlot()" style="margin-top:.5rem;">+ Add audio ad</button>
+      <div class="help-text" id="audio-ads-help">Ads marked "Audio Ad" in the Ad Library for this channel. Videos in an ad's playlist publish to this show with that ad; videos in the main playlist publish without one. A video in more than one playlist publishes once, with the first matching ad. Load playlists above to choose playlists.</div>
     </div>
     <!-- Platform ads toggle (only relevant for hosts with an ad program) -->
     <div class="checkbox-group" id="ads-group" style="display:none;">
@@ -265,6 +257,8 @@
 let editingId = null;
 
 function onChannelChange() {
+  loadedPlaylists = null;
+  loadChannelAudioAds();
   // Playlists are channel-specific; clear any selection from a different channel.
   document.getElementById('f-playlist').innerHTML = '<option value="">— Choose a channel above, then Load playlists —</option>';
   document.getElementById('playlist-fetch-status').textContent = '';
@@ -317,9 +311,9 @@ function openCreateModal() {
   document.getElementById('f-bz-name').value = '';
   // ads
   document.getElementById('f-ads').checked = false;
-  document.getElementById('f-audio-ad').value = '';
-  document.getElementById('f-audio-ad-instr').value = '';
-  onAudioAdChange();
+  adSlots = [];
+  loadedPlaylists = null;
+  loadChannelAudioAds();
   onPlatformChange();
   document.getElementById('modal').classList.add('open');
 }
@@ -370,9 +364,9 @@ function openEditModal(cfg) {
     document.getElementById('f-sp-name').value = cfg.destination_show_name || '';
   }
   document.getElementById('f-ads').checked = !!cfg.has_platform_ads;
-  document.getElementById('f-audio-ad').value = cfg.audio_ad_position || '';
-  document.getElementById('f-audio-ad-instr').value = cfg.audio_ad_instruction || '';
-  onAudioAdChange();
+  try { adSlots = JSON.parse(cfg.audio_ad_slots || '[]') || []; } catch (_) { adSlots = []; }
+  loadedPlaylists = null;
+  loadChannelAudioAds();
   onPlatformChange();
   document.getElementById('modal').classList.add('open');
 }
@@ -428,15 +422,116 @@ async function fetchPlaylists() {
       sel.appendChild(o);
     }
     status.textContent = data.playlists.length + ' playlists loaded.';
+    loadedPlaylists = data.playlists.map(p => ({id: p.id, title: p.title}));
+    renderAudioAdSlots();
   } catch (e) {
     status.textContent = 'Error: ' + e.message;
   }
 }
 
-function onAudioAdChange() {
-  const show = document.getElementById('f-audio-ad').value === 'describe';
-  document.getElementById('f-audio-ad-instr').style.display = show ? 'block' : 'none';
-  document.getElementById('f-audio-ad-instr-help').style.display = show ? 'block' : 'none';
+// ---- Audio ad slots ------------------------------------------------------
+const MAX_AUDIO_AD_SLOTS = 3;
+let adSlots = [];            // [{ad_id, position, playlist_id, instruction}]
+let channelAudioAds = [];    // ads marked Audio Ad for the chosen channel
+let loadedPlaylists = null;  // [{id, title}] once "Load playlists" has run
+const AD_POSITIONS = [
+  ['pre', 'Pre-roll (start of episode)'],
+  ['post', 'Post-roll (end of episode)'],
+  ['mid', 'Mid-roll (choose a spot in the middle for me)'],
+  ['describe', 'Describe where it goes'],
+];
+
+async function loadChannelAudioAds() {
+  const chanId = document.getElementById('f-channel').value;
+  channelAudioAds = [];
+  if (chanId) {
+    try {
+      const r = await fetch('/api/ads/library?channel_id=' + encodeURIComponent(chanId));
+      const data = await r.json();
+      channelAudioAds = (data.ads || []).filter(a => a.is_audio_ad);
+    } catch (_) {}
+  }
+  renderAudioAdSlots();
+}
+
+function addAudioAdSlot() {
+  if (adSlots.length >= MAX_AUDIO_AD_SLOTS) return;
+  adSlots.push({ad_id: '', position: 'pre', playlist_id: '', instruction: ''});
+  renderAudioAdSlots();
+}
+
+function removeAudioAdSlot(i) {
+  adSlots.splice(i, 1);
+  renderAudioAdSlots();
+}
+
+function setSlot(i, key, value) {
+  adSlots[i][key] = value;
+  if (key === 'position') renderAudioAdSlots();
+}
+
+function _opt(value, label, selected) {
+  const o = document.createElement('option');
+  o.value = value; o.textContent = label;
+  if (String(value) === String(selected || '')) o.selected = true;
+  return o;
+}
+
+function renderAudioAdSlots() {
+  const box = document.getElementById('audio-ad-slots');
+  box.innerHTML = '';
+  adSlots.forEach((sl, i) => {
+    const row = document.createElement('div');
+    row.style.cssText = 'border:1px solid var(--border, #333);border-radius:6px;padding:.6rem;margin-top:.5rem;';
+    const head = document.createElement('div');
+    head.style.cssText = 'display:flex;justify-content:space-between;align-items:center;margin-bottom:.4rem;';
+    head.innerHTML = '<strong>Audio ad ' + (i + 1) + '</strong>';
+    const rm = document.createElement('button');
+    rm.type = 'button'; rm.className = 'btn-secondary'; rm.textContent = 'Remove';
+    rm.onclick = () => removeAudioAdSlot(i);
+    head.appendChild(rm);
+    row.appendChild(head);
+
+    const ad = document.createElement('select');
+    ad.appendChild(_opt('', channelAudioAds.length ? '— Choose an ad —' : '— No Audio Ads in this channel\'s Ad Library —', sl.ad_id));
+    channelAudioAds.forEach(a => ad.appendChild(_opt(a.id, a.display_name, sl.ad_id)));
+    if (sl.ad_id && !channelAudioAds.some(a => String(a.id) === String(sl.ad_id)))
+      ad.appendChild(_opt(sl.ad_id, 'Ad #' + sl.ad_id + ' (no longer marked Audio Ad)', sl.ad_id));
+    ad.onchange = e => setSlot(i, 'ad_id', e.target.value);
+    row.appendChild(ad);
+
+    const pos = document.createElement('select');
+    pos.style.marginTop = '.4rem';
+    AD_POSITIONS.forEach(([v, l]) => pos.appendChild(_opt(v, l, sl.position)));
+    pos.onchange = e => setSlot(i, 'position', e.target.value);
+    row.appendChild(pos);
+
+    if (sl.position === 'describe') {
+      const ta = document.createElement('textarea');
+      ta.rows = 2; ta.maxLength = 500; ta.style.cssText = 'margin-top:.4rem;width:100%;';
+      ta.placeholder = 'e.g. Right after the PrizePicks ad read';
+      ta.value = sl.instruction || '';
+      ta.oninput = e => setSlot(i, 'instruction', e.target.value);
+      row.appendChild(ta);
+      const h = document.createElement('div');
+      h.className = 'help-text';
+      h.textContent = "We transcribe each episode and place the ad at the spot you describe. If that moment isn't in an episode, the ad goes in a natural pause near the middle instead.";
+      row.appendChild(h);
+    }
+
+    const pl = document.createElement('select');
+    pl.style.marginTop = '.4rem';
+    pl.appendChild(_opt('', 'Main playlist (every episode it publishes)', sl.playlist_id));
+    (loadedPlaylists || []).forEach(p => pl.appendChild(_opt(p.id, 'Ad playlist: ' + p.title, sl.playlist_id)));
+    if (sl.playlist_id && !(loadedPlaylists || []).some(p => p.id === sl.playlist_id))
+      pl.appendChild(_opt(sl.playlist_id, 'Current: ' + sl.playlist_id + ' (Load playlists to change)', sl.playlist_id));
+    pl.onchange = e => setSlot(i, 'playlist_id', e.target.value);
+    row.appendChild(pl);
+
+    box.appendChild(row);
+  });
+  document.getElementById('add-audio-ad-btn').style.display =
+    adSlots.length >= MAX_AUDIO_AD_SLOTS ? 'none' : '';
 }
 
 async function saveConfig() {
@@ -446,12 +541,18 @@ async function saveConfig() {
     channel_id: parseInt(document.getElementById('f-channel').value) || null,
     source_playlist_id: document.getElementById('f-playlist').value.trim(),
     destination_type: platform,
-    audio_ad_position: document.getElementById('f-audio-ad').value || null,
-    audio_ad_instruction: document.getElementById('f-audio-ad-instr').value.trim() || null,
+    audio_ad_slots: adSlots.map(sl => ({
+      ad_id: sl.ad_id ? parseInt(sl.ad_id) : null,
+      position: sl.position,
+      playlist_id: sl.playlist_id || '',
+      instruction: (sl.instruction || '').trim(),
+    })),
   };
-  if (payload.audio_ad_position === 'describe' && !payload.audio_ad_instruction) {
-    alert('Describe where the audio ad should go.');
-    return;
+  for (const [i, sl] of payload.audio_ad_slots.entries()) {
+    if (!sl.ad_id) { alert('Audio ad ' + (i + 1) + ': choose an ad.'); return; }
+    if (sl.position === 'describe' && !sl.instruction) {
+      alert('Audio ad ' + (i + 1) + ': describe where the ad should go.'); return;
+    }
   }
   if (platform === 'transistor') {
     const showSel = document.getElementById('f-show');
