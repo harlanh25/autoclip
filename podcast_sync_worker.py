@@ -406,6 +406,33 @@ def auto_mid_position(path, duration):
     return (a + b) / 2.0
 
 
+def _api_key(name):
+    """An API key from the environment, else from Secret Manager.
+
+    The VM's sync env has never held OpenAI/Anthropic keys (checked
+    2026-12-15) - only the web app used them, from Secret Manager. Reading
+    the same secrets here keeps the keys out of plain-text files on the VM
+    (the YouTube key in the unit file is already a known exposure) and means
+    a rotation only happens in one place. Uses the REST API through
+    google-auth, which google-cloud-storage already installs, so no new
+    package. Needs roles/secretmanager.secretAccessor for the VM's service
+    account on each secret.
+    """
+    val = os.environ.get(name)
+    if val:
+        return val
+    import base64
+    import google.auth
+    from google.auth.transport.requests import AuthorizedSession
+    creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    url = ("https://secretmanager.googleapis.com/v1/projects/youtube-podcast-sync-502121/"
+           f"secrets/{name}/versions/latest:access")
+    r = AuthorizedSession(creds).get(url, timeout=30)
+    if not r.ok:
+        raise RuntimeError(f"could not read {name} from Secret Manager: {r.status_code} {r.text[:200]}")
+    return base64.b64decode(r.json()["payload"]["data"]).decode().strip()
+
+
 # Transcription for the "describe where" option. Same Whisper settings as
 # app.py's /api/transcribe so the two behave alike.
 def transcribe_for_placement(path, tmpdir):
@@ -416,7 +443,7 @@ def transcribe_for_placement(path, tmpdir):
     yt-dlp's quality is ~100 MB.
     """
     from openai import OpenAI
-    client = OpenAI()
+    client = OpenAI(api_key=_api_key("OPENAI_API_KEY"))
     dur = _probe_duration(path) or 0.0
     segs, start, i = [], 0.0, 0
     while start < dur:
@@ -503,7 +530,7 @@ def describe_position(segs, instruction, conn=None, user_id=None):
         "timestamp). If nothing in this episode matches the instruction, set "
         "found to false and leave quote empty - do not guess a different "
         "spot.\n\n<transcript>\n" + "\n".join(lines) + "\n</transcript>")
-    client = anthropic.Anthropic()
+    client = anthropic.Anthropic(api_key=_api_key("ANTHROPIC_API_KEY"))
     resp = client.messages.create(
         model=AD_PLACEMENT_MODEL,
         max_tokens=16000,
