@@ -1,0 +1,12 @@
+-- "Mark spam" on the admin users page (2026-12-15). A spammer who was
+-- simply deleted could sign in with the same Google account and get a fresh
+-- demo trial (AUTO_DEMO_SIGNUPS). mark_user_spam() keeps the row as a
+-- blocked tombstone instead; auth.google_callback refuses it.
+--
+-- Run as the `postgres` user (Cloud Shell: gcloud sql connect autoclip-db
+-- --user=postgres, then \c autoclip). autoclip_app does not own users, so
+-- the ALTER is refused from the VM env.
+--
+-- Safe in either order with the deploy: the code reads blocked_at with
+-- .get(), and "Mark spam" fails and rolls back cleanly until this runs.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS blocked_at TIMESTAMP;

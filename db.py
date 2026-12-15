@@ -211,8 +211,8 @@ def set_user_role(user_id, role):
 #   - thumbnails_library / ads: belong to the channel, not the uploader;
 #     only created_by_user_id is cleared.
 # Every child row is removed explicitly rather than trusting ON DELETE
-# CASCADE, because prod Postgres was migrated from SQLite and its FKs are
-# not guaranteed to match schema.sql.
+# CASCADE: checked 2026-12-15, prod Postgres has NO foreign keys at all
+# (migrated from SQLite), so nothing cascades and nothing blocks.
 
 ACTIVE_STRIPE_STATUSES = ('active', 'trialing', 'past_due', 'unpaid', 'incomplete')
 
@@ -298,18 +298,9 @@ def user_delete_plan(user_id, acting_admin_id):
     }
 
 
-def delete_user(user_id, acting_admin_id):
-    """Delete a user and everything only they own, in one transaction.
-
-    Returns the plan dict. Raises ValueError with the blockers if any.
-    """
-    plan = user_delete_plan(user_id, acting_admin_id)
-    if plan is None:
-        raise LookupError('user not found')
-    if plan['blockers']:
-        raise ValueError(' '.join(plan['blockers']))
-    db = get_db()
-    try:
+def _purge_user_data(db, user_id, plan):
+    """Remove everything only this user owns. Caller commits or rolls back."""
+    if True:
         for cid in plan['config_ids']:
             db.execute("DELETE FROM audio_synced_episodes WHERE config_id = ?", (cid,))
             db.execute("DELETE FROM audio_sync_runs WHERE config_id = ?", (cid,))
@@ -317,21 +308,84 @@ def delete_user(user_id, acting_admin_id):
         for sid in plan['session_ids']:
             db.execute("DELETE FROM publish_jobs WHERE session_id = ?", (sid,))
             db.execute("DELETE FROM sessions WHERE session_id = ?", (sid,))
-        # Finished jobs on sessions we keep (shared channels) are history;
-        # only the user link goes. __PUBLISH_JOBS_USER__
+        # Any other publish_jobs rows are finished history (running ones
+        # block the delete). Prod has no FK on publish_jobs.user_id, so
+        # these would otherwise point at a user id that no longer exists.
         db.execute("DELETE FROM publish_jobs WHERE user_id = ?", (user_id,))
         db.execute("DELETE FROM usage_monthly WHERE user_id = ?", (user_id,))
-        # usage_events is kept: it is real money spent, and the margin
-        # report's all-time totals should not shrink. __USAGE_EVENTS__
+        # Backs the per-segment thumbnail cap (plans.py); meaningless once
+        # their sessions are gone. Not in schema.sql - found in prod.
+        db.execute("DELETE FROM thumbnail_generations WHERE user_id = ?", (user_id,))
         db.execute("UPDATE thumbnails_library SET created_by_user_id = NULL WHERE created_by_user_id = ?", (user_id,))
         db.execute("UPDATE ads SET created_by_user_id = NULL WHERE created_by_user_id = ?", (user_id,))
         db.execute("DELETE FROM user_channels WHERE user_id = ?", (user_id,))
+
+
+def _checked_plan(user_id, acting_admin_id):
+    plan = user_delete_plan(user_id, acting_admin_id)
+    if plan is None:
+        raise LookupError('user not found')
+    if plan['blockers']:
+        raise ValueError(' '.join(plan['blockers']))
+    return plan
+
+
+def delete_user(user_id, acting_admin_id):
+    """Delete a user and everything only they own, in one transaction.
+
+    Returns the plan dict. Raises ValueError with the blockers if any.
+    Note a deleted user can sign in again and AUTO_DEMO_SIGNUPS gives them
+    a fresh demo account - use mark_user_spam() to keep someone out.
+    """
+    plan = _checked_plan(user_id, acting_admin_id)
+    db = get_db()
+    try:
+        _purge_user_data(db, user_id, plan)
+        # usage_events goes only on a full delete. The margin report is
+        # FROM users LEFT JOIN usage_events, so once the user row is gone
+        # their costs drop out of the report anyway; keeping the rows would
+        # just leave orphans. Mark-spam keeps the row, so it keeps these.
+        db.execute("DELETE FROM usage_events WHERE user_id = ?", (user_id,))
         db.execute("DELETE FROM users WHERE id = ?", (user_id,))
         db.commit()
     except Exception:
         db.rollback()
         raise
     return plan
+
+
+def mark_user_spam(user_id, acting_admin_id):
+    """Purge a user's data like delete_user, but keep the users row as a
+    tombstone with blocked_at set and is_approved=0.
+
+    Why keep the row: users.google_id is UNIQUE and create_or_update_user
+    only auto-approves NEW rows, so while the row exists the same Google
+    account can never get a fresh demo trial. auth.google_callback refuses
+    sign-in when blocked_at is set. Needs users.blocked_at
+    (schema_spam_block.sql, run as postgres) - without it the UPDATE fails
+    and the transaction rolls back, leaving the user untouched.
+    """
+    plan = _checked_plan(user_id, acting_admin_id)
+    db = get_db()
+    try:
+        _purge_user_data(db, user_id, plan)
+        db.execute(
+            "UPDATE users SET is_approved = 0, blocked_at = CURRENT_TIMESTAMP, "
+            "video_tier = 'demo', audio_tier = 'demo', has_clipping = 0, has_audio = 0, "
+            "trial_expires_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (user_id,)
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return plan
+
+
+def unblock_user(user_id):
+    """Undo mark_user_spam's block. Does not re-approve; use Approve for that."""
+    get_db().execute("UPDATE users SET blocked_at = NULL WHERE id = ?", (user_id,))
+    get_db().commit()
 
 
 # --- Channel helpers ---
