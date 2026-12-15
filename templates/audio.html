@@ -162,6 +162,12 @@
       </select>
       <div class="help-text" id="playlist-fetch-status"></div>
       <div class="help-text"><strong>Must be set to Public.</strong> The sync worker checks this playlist without logging in, so Private or Unlisted playlists will look empty and nothing will sync. Playlists below are labeled with their current visibility — switch to Public in YouTube Studio first if needed.</div>
+      {# Why: the sync reads only the first 20 videos in playlist order. A
+         hand-ordered playlist adds new uploads at the bottom, so they never
+         reach the first 20. Trials to Triumph (43 videos) synced nothing
+         from 2026-12-03 to 2026-12-14 while every run reported success.
+         Fixed by reordering the playlist newest-first in YouTube Studio. #}
+      <div class="help-text"><strong>Sort the playlist newest first.</strong> The sync checks the 20 videos at the top of the playlist. If new videos get added at the bottom, they'll never sync. In YouTube Studio, set this playlist to order by newest first, or have new videos added to the top.</div>
     </div>
     <div class="form-group">
       <label>Podcast Platform</label>
