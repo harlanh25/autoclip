@@ -84,6 +84,21 @@
   .ep-time { color: var(--muted); font-size: 0.72rem; white-space: nowrap; }
   .ep-err { color: #f87171; font-size: 0.72rem; margin-top: 0.15rem; }
   .ep-empty { color: var(--muted); font-size: 0.82rem; padding: 0.5rem 0; }
+  /* Live sync status (added 2026-12-15): progress bar + ETA while a sync is
+     queued or running, filled by pollSyncStatus() from /api/audio/sync_status. */
+  .sync-status { margin-top: 1rem; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 0.85rem 1rem; display: none; }
+  .sync-status.show { display: block; }
+  .sync-status.done { border-color: rgba(52,168,83,0.35); }
+  .sync-status.fail { border-color: rgba(239,68,68,0.35); }
+  .ss-top { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; font-size: 0.85rem; font-weight: 600; }
+  .ss-eta { color: var(--muted); font-weight: 500; font-size: 0.8rem; white-space: nowrap; }
+  .ss-bar { height: 8px; background: var(--bg3); border-radius: 6px; overflow: hidden; margin: 0.6rem 0 0.5rem; position: relative; }
+  .ss-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-light)); border-radius: 6px; transition: width 0.8s ease; }
+  .ss-bar.indeterminate .ss-fill { width: 30% !important; position: absolute; animation: ss-slide 1.4s ease-in-out infinite; }
+  @keyframes ss-slide { 0% { left: -30%; } 100% { left: 100%; } }
+  .ss-sub { color: var(--muted); font-size: 0.78rem; line-height: 1.5; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ss-done-text { color: #4ade80; }
+  .ss-fail-text { color: #f87171; }
 </style>
 </head>
 <body>
@@ -125,6 +140,7 @@
         <button class="btn-sm" onclick="toggleActive({{ c.id }}, {{ 'false' if c.is_active else 'true' }})">{% if c.is_active %}Deactivate{% else %}Activate{% endif %}</button>
         <button class="btn-sm danger" onclick="deleteConfig({{ c.id }})">Delete</button>
       </div>
+      <div class="sync-status" id="sync-status-{{ c.id }}" data-config-id="{{ c.id }}"></div>
       <div class="episodes-wrap" id="episodes-{{ c.id }}"></div>
     </div>
     {% endfor %}
@@ -606,17 +622,28 @@ async function syncNow(id, btn) {
   try {
     const r = await fetch(`/api/audio/configs/${id}/sync_now`, { method: 'POST' });
     const data = await r.json();
+    if (r.status === 409 && /already running/i.test(data.error || '')) {
+      // A sync (hourly or an earlier press) is already going: show it rather
+      // than an error the customer can't act on.
+      btn.textContent = original;
+      btn.disabled = false;
+      pollSyncStatus(true);
+      return;
+    }
     if (!r.ok) {
       alert('Sync failed to start: ' + (data.error || 'unknown'));
       btn.textContent = original;
       btn.disabled = false;
       return;
     }
-    // The sync runs on the VM, which checks for requests once a minute.
-    btn.textContent = 'Queued, starts within a minute';
-    const wrap = document.getElementById('episodes-' + id);
-    if (wrap && !wrap.classList.contains('open')) { loadEpisodes(id); }
-    setTimeout(() => { btn.textContent = original; btn.disabled = false; }, 5000);
+    // The sync runs on the VM, which checks for requests once a minute. The
+    // status bar under the card takes it from here; the button stays disabled
+    // until the run finishes so a second press can't stack another request.
+    btn.textContent = 'Syncing…';
+    btn.dataset.originalText = original;
+    syncWatch[id] = { btn: btn, sawRun: false, pressedAt: Date.now() };
+    renderSyncStatus({ config_id: id, state: 'queued', queued: { age_s: 0 } });
+    pollSyncStatus(true);
   } catch (e) {
     alert('Error: ' + e.message);
     btn.textContent = original;
@@ -678,6 +705,137 @@ async function loadEpisodes(id) {
     wrap.innerHTML = '<div class="ep-empty">Error: ' + escapeHtml(e.message) + '</div>';
   }
 }
+
+// ---- Live sync status -------------------------------------------------
+// Polls fast (4s) while any card is queued or running, slowly (30s) otherwise
+// so an hourly sync that starts while the page is open still shows up.
+const syncWatch = {};        // config id -> {btn, sawRun, last}
+const syncLastSeen = {};     // config id -> last running snapshot
+let syncPollTimer = null;
+const STEP_LABELS = {
+  downloading: 'Downloading audio from YouTube',
+  checking_length: 'Checking the download is complete',
+  adding_ad: 'Adding your audio ad',
+  uploading: 'Uploading to your podcast host',
+};
+
+function fmtDuration(s) {
+  s = Math.max(0, Math.round(s));
+  if (s < 60) return s + 's';
+  const m = Math.round(s / 60);
+  if (m < 60) return m + ' min';
+  return Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
+}
+
+function renderSyncStatus(st) {
+  const el = document.getElementById('sync-status-' + st.config_id);
+  if (!el) return;
+  const id = st.config_id;
+  const watch = syncWatch[id];
+  let cls = 'sync-status show', title = '', titleHtml = null, eta = '', sub = '', pct = null, indet = false;
+
+  if (st.state === 'queued') {
+    indet = true;
+    title = 'Queued';
+    sub = (st.queued && st.queued.waiting_on_other_sync)
+      ? 'The scheduled hourly sync is running. This starts as soon as it finishes.'
+      : 'Starting within a minute…';
+  } else if (st.state === 'running') {
+    const r = st.running || {};
+    syncLastSeen[id] = r;
+    if (watch) watch.sawRun = true;
+    if (r.stage === 'checking' || r.total === null || r.total === undefined) {
+      indet = true;
+      title = 'Checking your playlist for new episodes…';
+      sub = 'Running for ' + fmtDuration(r.elapsed_s || 0);
+    } else if (r.total === 0) {
+      pct = 100;
+      title = 'No new episodes to sync';
+      sub = 'Finishing up…';
+    } else {
+      pct = r.percent || 0;
+      const cur = r.current;
+      const n = cur ? cur.index : Math.min(r.done + 1, r.total);
+      title = 'Episode ' + n + ' of ' + r.total;
+      if (cur) title += ': ' + (STEP_LABELS[cur.step] || 'Working');
+      if (r.eta_s === null || r.eta_s === undefined) eta = 'Estimating time left…';
+      else if (r.eta_s < 30) eta = 'Finishing up…';
+      else eta = 'About ' + fmtDuration(r.eta_s) + ' left';
+      const parts = [];
+      if (cur && cur.title) parts.push('“' + cur.title + '”');
+      parts.push(r.published + ' published' + (r.failed ? ', ' + r.failed + ' failed' : ''));
+      sub = parts.join(' · ');
+    }
+  } else {
+    // Idle. Show the result only for a run this page watched, so the card
+    // isn't cluttered with old news on every load.
+    const seen = syncLastSeen[id];
+    if (!watch && !seen) {
+      // Leave a Done/failed result up until the page is reloaded.
+      if (!/\b(done|fail)\b/.test(el.className)) el.className = 'sync-status';
+      return;
+    }
+    const last = st.last || {};
+    const sincePress = watch ? (Date.now() - watch.pressedAt) / 1000 : 0;
+    if (watch && !watch.sawRun && (!st.last || last.ago_s > sincePress + 5)) {
+      // The request left the queue but no run finished since the press: the
+      // VM dropped it (sync paused, or the account lost audio access).
+      cls += ' fail';
+      titleHtml = '<span class="ss-fail-text">The sync didn’t run</span>';
+      sub = 'Make sure this sync is active, then try again.';
+    } else if (last.status === 'error') {
+      cls += ' fail';
+      titleHtml = '<span class="ss-fail-text">Sync failed</span>';
+      sub = last.message || 'Check History for details.';
+    } else {
+      cls += ' done';
+      const n = last.episodes_synced || 0;
+      const failed = seen ? (seen.failed || 0) : 0;
+      titleHtml = '<span class="ss-done-text">Done</span>';
+      sub = n === 0 && !failed
+        ? (last.message ? 'Nothing published: ' + last.message + '.' : 'No new episodes to sync. You’re up to date.')
+        : n + ' episode' + (n === 1 ? '' : 's') + ' published'
+          + (failed ? ', ' + failed + ' failed (see History; it retries next hour)' : '') + '.';
+    }
+    pct = 100;
+    if (watch && watch.btn) {
+      watch.btn.textContent = watch.btn.dataset.originalText || 'Sync Now';
+      watch.btn.disabled = false;
+    }
+    delete syncWatch[id];
+    delete syncLastSeen[id];
+    const hist = document.getElementById('episodes-' + id);
+    if (hist && hist.classList.contains('open')) loadEpisodes(id);
+  }
+
+  el.className = cls;
+  el.innerHTML =
+    '<div class="ss-top"><div>' + (titleHtml !== null ? titleHtml : escapeHtml(title)) + '</div>' +
+    '<div class="ss-eta">' + escapeHtml(eta) + '</div></div>' +
+    '<div class="ss-bar' + (indet ? ' indeterminate' : '') + '"><div class="ss-fill" style="width:' +
+      (pct === null ? 0 : pct) + '%"></div></div>' +
+    '<div class="ss-sub" title="' + escapeHtml(sub) + '">' + escapeHtml(sub) + '</div>';
+}
+
+async function pollSyncStatus(soon) {
+  clearTimeout(syncPollTimer);
+  const ids = Array.from(document.querySelectorAll('.sync-status')).map(e => e.dataset.configId);
+  if (!ids.length) return;
+  let busy = Object.keys(syncWatch).length > 0;
+  try {
+    const r = await fetch('/api/audio/sync_status?ids=' + ids.join(','));
+    if (r.ok) {
+      const data = await r.json();
+      for (const st of (data.configs || [])) {
+        if (st.state !== 'idle') busy = true;
+        renderSyncStatus(st);
+      }
+    }
+  } catch (e) { /* network blip: try again next tick */ }
+  syncPollTimer = setTimeout(() => pollSyncStatus(false), busy ? 4000 : 30000);
+}
+
+document.addEventListener('DOMContentLoaded', () => pollSyncStatus(true));
 
 function escapeHtml(s) {
   return String(s)

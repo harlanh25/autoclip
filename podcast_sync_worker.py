@@ -847,6 +847,148 @@ def _episode_description(video: dict, video_id: str) -> str:
     return f"{desc}\n\nSource: {link}"
 
 
+# ----------------------------------------------------------------------
+# Live progress for the Audio page
+# ----------------------------------------------------------------------
+# Added 2026-12-15 so the Audio page can show a progress bar and ETA while a
+# sync runs, above all right after a customer presses Sync Now. Before this the
+# only feedback was "Queued, starts within a minute" and then nothing until
+# the History list changed, which can be 10+ minutes later.
+#
+# Where it is stored: the 'running' audio_sync_runs row's error_message, as
+# JSON prefixed with PROGRESS_PREFIX. Not a new column because the app's DB
+# user can't ALTER tables (same reason Sync Now queues a runs row, see
+# run_pending_requests), and nothing reads error_message on a running row.
+# Every way a run ends overwrites it: success clears it, error/cap/trial-ended
+# write their own message. A run killed mid-sync leaves the JSON behind on a
+# row stuck at 'running'; the app ignores progress older than
+# STALE_PROGRESS_SECONDS (app.py) for exactly that case.
+#
+# Why its own connection: process_config's connection keeps a transaction
+# open between commits (the cost rows and the episode record commit together
+# after each publish), so an UPDATE on it would stay invisible to the web app
+# until the episode finished, and committing it early would commit those
+# half-done rows too. The second connection autocommits each write.
+#
+# It must never break or stall a sync. Every write is wrapped and swallowed,
+# the first failure turns progress off for the rest of the run, and on
+# Postgres the connection gets a 2s lock_timeout: if the main connection ever
+# held an uncommitted write on the run row, a plain UPDATE here would wait for
+# it forever, and since both run in one thread that would hang the sync.
+PROGRESS_PREFIX = "progress:"
+
+
+def _never_raises(fn):
+    """Progress is cosmetic. A bug in it must not reach process_config: an
+    exception from end_episode(True) would land in the per-episode except and
+    record an episode that was just published as failed, which the next sync
+    would then publish again."""
+    def wrapper(self, *a, **k):
+        try:
+            return fn(self, *a, **k)
+        except Exception as e:
+            self.enabled = False
+            log.warning(f"[cfg={self.config_id}] progress bug, updates off: {e}")
+    return wrapper
+
+
+class SyncProgress:
+    def __init__(self, run_id, config_id):
+        self.run_id = run_id
+        self.config_id = config_id
+        self.conn = None
+        self.enabled = run_id is not None
+        self.state = {
+            "v": 1,
+            "stage": "checking",      # checking (playlist) | syncing
+            "total": None,            # episodes this run will try
+            "done": 0,                # finished, success or failed
+            "published": 0,
+            "failed": 0,
+            "current": None,          # {"title", "index", "step", "audio_sec"}
+            "remaining_audio_sec": None,
+            "ep_seconds": [],         # wall time of each finished episode
+            "ep_audio_sec": [],       # source length of each finished episode
+            "ep_started": None,       # unix time the current episode began
+            "updated": None,          # unix time of this write
+        }
+
+    @_never_raises
+    def _write(self):
+        if not self.enabled:
+            return
+        import time
+        self.state["updated"] = time.time()
+        try:
+            if self.conn is None:
+                import db as _db
+                self.conn = _db.get_conn()
+                if _db.is_postgres():
+                    self.conn.execute("SET lock_timeout = '2s'")
+                    self.conn.execute("SET statement_timeout = '5s'")
+                    self.conn.commit()
+            self.conn.execute(
+                "UPDATE audio_sync_runs SET error_message=? "
+                "WHERE id=? AND status='running'",
+                (PROGRESS_PREFIX + json.dumps(self.state), self.run_id),
+            )
+            self.conn.commit()
+        except Exception as e:
+            self.enabled = False
+            log.warning(f"[cfg={self.config_id}] progress updates off for this run: {e}")
+            self.close()
+
+    @_never_raises
+    def found(self, videos):
+        self.state["stage"] = "syncing"
+        self.state["total"] = len(videos)
+        self.state["remaining_audio_sec"] = sum(int(v.get("durationSec") or 0) for v in videos)
+        self._write()
+
+    @_never_raises
+    def start_episode(self, index, video):
+        import time
+        self.state["current"] = {
+            "title": (video.get("title") or "")[:200],
+            "index": index,
+            "step": "downloading",
+            "audio_sec": int(video.get("durationSec") or 0),
+        }
+        self.state["ep_started"] = time.time()
+        self._write()
+
+    @_never_raises
+    def step(self, name):
+        if self.state["current"]:
+            self.state["current"]["step"] = name
+            self._write()
+
+    @_never_raises
+    def end_episode(self, ok):
+        import time
+        cur = self.state["current"] or {}
+        if self.state["ep_started"]:
+            self.state["ep_seconds"].append(round(time.time() - self.state["ep_started"], 1))
+            self.state["ep_audio_sec"].append(cur.get("audio_sec") or 0)
+        if self.state["remaining_audio_sec"] is not None:
+            self.state["remaining_audio_sec"] = max(
+                0, self.state["remaining_audio_sec"] - (cur.get("audio_sec") or 0))
+        self.state["done"] += 1
+        self.state["published" if ok else "failed"] += 1
+        self.state["current"] = None
+        self.state["ep_started"] = None
+        self._write()
+
+    @_never_raises
+    def close(self):
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            self.conn = None
+
+
 def process_config(conn, config: dict) -> int:
     """Process one sync config. Returns number of episodes synced."""
     config_id = config["id"]
@@ -864,6 +1006,7 @@ def process_config(conn, config: dict) -> int:
         run_id = conn.execute(_run_sql, (config_id,)).lastrowid
     conn.commit()
 
+    progress = SyncProgress(run_id, config_id)
     synced_count = 0
     try:
         # Check user's monthly cap
@@ -994,8 +1137,9 @@ def process_config(conn, config: dict) -> int:
 
         # Process oldest-first so podcast order is chronological
         new_videos.reverse()
+        progress.found(new_videos)
 
-        for v in new_videos:
+        for _ep_index, v in enumerate(new_videos, 1):
             # Re-check cap before each episode
             if cap is not None and (used + synced_count) >= cap:
                 log.warning(f"[cfg={config_id}] Cap reached mid-run. Stopping.")
@@ -1004,6 +1148,7 @@ def process_config(conn, config: dict) -> int:
             video_id = v["videoId"]
             title = v["title"] or "Untitled episode"
             log.info(f"[cfg={config_id}]   syncing {video_id} - {title!r}")
+            progress.start_episode(_ep_index, v)
 
             try:
                 with tempfile.TemporaryDirectory() as tmpdir:
@@ -1025,6 +1170,7 @@ def process_config(conn, config: dict) -> int:
                     # because dedup only skips status='success' rows the next
                     # hourly sync retries it. Nothing unverified is published -
                     # an episode an hour late beats a truncated one.
+                    progress.step("checking_length")
                     _want = v.get("durationSec")
                     _got = _probe_duration(mp3_path)
                     if not _want:
@@ -1049,6 +1195,7 @@ def process_config(conn, config: dict) -> int:
                     _slot = slot_for_video.get(video_id) or main_slot
                     _pos = _slot.get("position") if _slot else None
                     if _pos in AUDIO_AD_POSITIONS:
+                        progress.step("adding_ad")
                         _ad = _fetch_ad(conn, _slot["ad_id"], config.get("channel_id"),
                                         os.path.join(tmpdir, "audio_ad"))
                         _with_ads = os.path.join(tmpdir, f"{video_id}_ads.mp3")
@@ -1099,6 +1246,7 @@ def process_config(conn, config: dict) -> int:
                     # live - the API cannot do this. When set, episodes are
                     # created but left as drafts.
                     should_publish = not config.get("has_platform_ads")
+                    progress.step("uploading")
                     episode_id = publish_episode(
                         destination_type=config.get("destination_type", "transistor"),
                         api_key=config["destination_api_key"],
@@ -1121,6 +1269,7 @@ def process_config(conn, config: dict) -> int:
                 )
                 conn.commit()
                 synced_count += 1
+                progress.end_episode(True)
 
             except Exception as ep_err:
                 log.error(f"[cfg={config_id}]   FAILED {video_id}: {ep_err}", exc_info=True)
@@ -1134,12 +1283,16 @@ def process_config(conn, config: dict) -> int:
                         conn.rollback()
                     except Exception as rb_err:
                         log.error(f"[cfg={config_id}]   rollback failed: {rb_err}")
+                progress.end_episode(False)
                 # Continue with next episode - don't let one bad video stop the config
 
-        # Mark run success
+        # Mark run success. error_message=NULL clears the live progress JSON
+        # (see SyncProgress). The progress connection is closed first so it
+        # can't be holding anything on this row.
+        progress.close()
         conn.execute(
-            "UPDATE audio_sync_runs SET finished_at=CURRENT_TIMESTAMP, status='success', episodes_synced=? "
-            "WHERE id=?",
+            "UPDATE audio_sync_runs SET finished_at=CURRENT_TIMESTAMP, status='success', "
+            "episodes_synced=?, error_message=NULL WHERE id=?",
             (synced_count, run_id),
         )
         conn.execute(
@@ -1150,6 +1303,7 @@ def process_config(conn, config: dict) -> int:
         log.info(f"[cfg={config_id}] Done. Synced {synced_count} episodes.")
 
     except Exception as e:
+        progress.close()
         log.error(f"[cfg={config_id}] Sync failed entirely: {e}", exc_info=True)
         # Clear any aborted transaction so the status write below can run.
         try:
@@ -1162,6 +1316,8 @@ def process_config(conn, config: dict) -> int:
             (synced_count, str(e)[:500], run_id),
         )
         conn.commit()
+    finally:
+        progress.close()
 
     return synced_count
 

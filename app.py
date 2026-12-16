@@ -3724,6 +3724,211 @@ def sync_audio_config_now(config_id):
     return jsonify({'status': 'queued'})
 
 
+# ----------------------------------------------------------------------
+# Live sync status for the Audio page (progress bar + ETA)
+# ----------------------------------------------------------------------
+# Added 2026-12-15. Sync Now used to answer "Queued, starts within a minute"
+# and then go silent until the History list changed, often 10+ minutes later,
+# so a customer couldn't tell a slow sync from a broken one (and for three
+# months it really was broken, see sync_audio_config_now). The worker writes
+# progress JSON into the running audio_sync_runs row's error_message (see
+# SyncProgress in podcast_sync_worker.py for why that column); this reads it.
+#
+# Read-only: nothing here writes to the database, so it cannot change what the
+# sync does.
+
+# A progress write older than this means the worker died mid-run (SIGKILL, VM
+# reboot) and left its row at 'running' forever. 45 min because one episode's
+# download is a single step with no writes in between, and a 3-hour episode
+# through the residential proxy can take a long time.
+STALE_PROGRESS_SECONDS = 45 * 60
+# A running row with no progress at all: either the VM still has the worker
+# from before progress existed, or it crashed in the first seconds. Rows like
+# that were already being left behind before this feature, so cap how long we
+# keep saying "Syncing".
+STALE_NO_PROGRESS_SECONDS = 2 * 60 * 60
+# Sync Now waits for the VM's one-minute timer. Past this, it is almost
+# certainly waiting for the hourly run to release the lock.
+QUEUE_NORMAL_SECONDS = 150
+_PROGRESS_PREFIX = "progress:"   # must match podcast_sync_worker.PROGRESS_PREFIX
+
+
+def _historical_seconds_per_episode(db, config_id):
+    """Average wall time per published episode over recent successful runs,
+    or None. Includes playlist fetching, so it runs a little high, which is
+    the right direction for an ETA."""
+    rows = db.execute(
+        "SELECT episodes_synced, "
+        + autoclip_db.epoch_age_expr('started_at') + " AS s_age, "
+        + autoclip_db.epoch_age_expr('finished_at') + " AS f_age "
+        "FROM audio_sync_runs WHERE config_id=? AND status='success' "
+        "AND episodes_synced > 0 AND finished_at IS NOT NULL "
+        "ORDER BY id DESC LIMIT 10",
+        (config_id,)
+    ).fetchall()
+    total_s, total_eps = 0.0, 0
+    for r in rows:
+        try:
+            dur = float(r['s_age']) - float(r['f_age'])
+        except (TypeError, ValueError):
+            continue
+        if dur > 0:
+            total_s += dur
+            total_eps += int(r['episodes_synced'])
+    return (total_s / total_eps) if total_eps else None
+
+
+def _sync_status_for(db, config_id):
+    out = {'config_id': config_id, 'state': 'idle'}
+
+    last = db.execute(
+        "SELECT status, episodes_synced, error_message, "
+        + autoclip_db.epoch_age_expr('finished_at') + " AS ago "
+        "FROM audio_sync_runs WHERE config_id=? AND status IN ('success','error') "
+        "AND finished_at IS NOT NULL ORDER BY id DESC LIMIT 1",
+        (config_id,)
+    ).fetchone()
+    if last:
+        msg = last['error_message'] or ''
+        out['last'] = {
+            'status': last['status'],
+            'episodes_synced': last['episodes_synced'] or 0,
+            'message': '' if msg.startswith(_PROGRESS_PREFIX) else msg[:300],
+            'ago_s': int(float(last['ago'] or 0)),
+        }
+
+    running = db.execute(
+        "SELECT id, error_message, "
+        + autoclip_db.epoch_age_expr('started_at') + " AS age "
+        "FROM audio_sync_runs WHERE config_id=? AND status='running' "
+        "ORDER BY id DESC LIMIT 1",
+        (config_id,)
+    ).fetchone()
+    if running:
+        age = float(running['age'] or 0)
+        msg = running['error_message'] or ''
+        prog = None
+        if msg.startswith(_PROGRESS_PREFIX):
+            try:
+                prog = json.loads(msg[len(_PROGRESS_PREFIX):])
+            except ValueError:
+                prog = None
+        now = time.time()
+        if prog and now - float(prog.get('updated') or 0) < STALE_PROGRESS_SECONDS:
+            out['state'] = 'running'
+            out['running'] = _running_view(db, config_id, prog, age, now)
+        elif not prog and age < STALE_NO_PROGRESS_SECONDS:
+            out['state'] = 'running'
+            out['running'] = {'elapsed_s': int(age), 'stage': 'checking',
+                              'total': None, 'percent': None, 'eta_s': None}
+
+    if out['state'] != 'running':
+        queued = db.execute(
+            "SELECT " + autoclip_db.epoch_age_expr('started_at') + " AS age "
+            "FROM audio_sync_runs WHERE config_id=? AND status='requested' "
+            "ORDER BY id LIMIT 1",
+            (config_id,)
+        ).fetchone()
+        if queued:
+            qage = int(float(queued['age'] or 0))
+            out['state'] = 'queued'
+            out['queued'] = {'age_s': qage,
+                             'waiting_on_other_sync': qage > QUEUE_NORMAL_SECONDS}
+    return out
+
+
+def _running_view(db, config_id, prog, age, now):
+    """Turn the worker's raw counters into a percent and an ETA.
+
+    ETA basis, best first: this run's own seconds per minute of audio (download
+    and upload time scale with episode length), then this run's seconds per
+    episode, then recent runs' seconds per episode. With none of those, no ETA:
+    a made-up number is worse than "estimating".
+    """
+    total = prog.get('total')
+    done = int(prog.get('done') or 0)
+    cur = prog.get('current') or None
+    ep_secs = [float(x) for x in (prog.get('ep_seconds') or [])]
+    ep_audio = [float(x) for x in (prog.get('ep_audio_sec') or [])]
+    cur_elapsed = (now - float(prog['ep_started'])) if prog.get('ep_started') else 0.0
+    remaining_eps = max(0, (total or 0) - done)
+
+    per_ep_est = None      # expected wall seconds for the current episode
+    eta = None
+    basis = None
+    if ep_secs and sum(ep_audio) > 0 and prog.get('remaining_audio_sec'):
+        rate = sum(ep_secs) / sum(ep_audio)
+        eta = rate * float(prog['remaining_audio_sec']) - cur_elapsed
+        if cur and cur.get('audio_sec'):
+            per_ep_est = rate * float(cur['audio_sec'])
+        basis = 'this_run'
+    elif ep_secs:
+        per_ep_est = sum(ep_secs) / len(ep_secs)
+        eta = per_ep_est * remaining_eps - cur_elapsed
+        basis = 'this_run'
+    else:
+        hist = _historical_seconds_per_episode(db, config_id)
+        if hist:
+            per_ep_est = hist
+            eta = hist * remaining_eps - cur_elapsed
+            basis = 'history'
+
+    percent = None
+    if total:
+        frac = 0.0
+        if cur and per_ep_est:
+            # Cap the current episode at 95% so the bar never claims done early.
+            frac = min(cur_elapsed / per_ep_est, 0.95)
+        percent = round(100.0 * (done + frac) / total, 1)
+    elif total == 0:
+        percent = 100.0
+
+    return {
+        'elapsed_s': int(age),
+        'stage': prog.get('stage') or 'checking',
+        'total': total,
+        'done': done,
+        'published': int(prog.get('published') or 0),
+        'failed': int(prog.get('failed') or 0),
+        'current': ({'title': cur.get('title') or '', 'index': cur.get('index'),
+                     'step': cur.get('step') or ''} if cur else None),
+        'percent': percent,
+        # 0 when we've overrun the estimate; the page says "finishing up".
+        'eta_s': (max(0, int(eta)) if eta is not None and remaining_eps else None),
+        'eta_basis': basis,
+    }
+
+
+@app.route('/api/audio/sync_status', methods=['GET'])
+def audio_sync_status():
+    """Live sync state for the given configs (?ids=1,2,3). Polled by the Audio
+    page every few seconds while a sync is queued or running."""
+    user = autoclip_auth.get_current_user()
+    ok, resp = _audio_gate(user)
+    if not ok:
+        return resp
+    try:
+        ids = [int(x) for x in (request.args.get('ids') or '').split(',') if x.strip()][:50]
+    except ValueError:
+        return jsonify({'error': 'bad ids'}), 400
+    db = autoclip_db.get_db()
+    out = []
+    for cid in ids:
+        row = db.execute("SELECT user_id FROM audio_sync_configs WHERE id=?", (cid,)).fetchone()
+        if not row or (row['user_id'] != user['id'] and user['role'] != 'admin'):
+            continue
+        try:
+            out.append(_sync_status_for(db, cid))
+        except Exception as e:
+            # warning, not info: info is discarded on Cloud Run.
+            app.logger.warning(f"sync_status: config {cid} failed: {e}")
+            try:
+                db.rollback()   # keep the connection usable for the next id
+            except Exception:
+                pass
+    return jsonify({'configs': out})
+
+
 @app.route('/api/audio/transistor/shows', methods=['POST'])
 def list_transistor_shows():
     """Given a Transistor API key, return the shows it can access.
